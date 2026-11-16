@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>SPA</title>
+  </head>
+  <body>
+    <video id="player" src="/media/sample.mp4" controls preload="auto" title="Первый ролик"></video>
+    <button id="next" type="button">Следующий ролик</button>
+    <script>
+      document.getElementById('next').addEventListener('click', () => {
+        history.pushState({ video: 2 }, '', '/pages/spa.html?v=2');
+        const video = document.getElementById('player');
+        video.title = 'Второй ролик';
+        video.src = '/media/sample.webm';
+        video.load();
+      });
+    </script>
+  </body>
+</html>

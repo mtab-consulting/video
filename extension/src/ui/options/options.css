@@ -1,0 +1,22 @@
+body {
+  margin: 0;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  background: #f4f7f8;
+  color: #14202b;
+}
+
+main {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 32px 20px 64px;
+}
+
+button {
+  font: inherit;
+  border: 0;
+  border-radius: 8px;
+  background: #0f766e;
+  color: white;
+  padding: 8px 12px;
+  cursor: pointer;
+}

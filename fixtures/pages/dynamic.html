@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>Динамический DOM</title>
+  </head>
+  <body>
+    <div id="slot"></div>
+    <script>
+      setTimeout(() => {
+        const video = document.createElement('video');
+        video.id = 'late';
+        video.src = '/media/sample.mp4';
+        video.controls = true;
+        video.title = 'Позднее видео';
+        document.getElementById('slot').append(video);
+      }, 2000);
+    </script>
+  </body>
+</html>

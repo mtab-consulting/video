@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>HLS с подписью</title>
+</head>
+<body>
+  <p>Относительные адреса сегментов сохраняют подпись.</p>
+  <script>
+    fetch('/media/hls-signed.m3u8?token=keepme').then((response) => response.text()).catch(() => undefined);
+  </script>
+</body>
+</html>

@@ -1,0 +1,236 @@
+export type SourceType =
+  | 'direct'
+  | 'hls'
+  | 'dash'
+  | 'blob-file'
+  | 'media-source'
+  | 'webrtc'
+  | 'websocket'
+  | 'screen-recording'
+  | 'unknown';
+
+export type DetectionOrigin =
+  | 'dom'
+  | 'metadata'
+  | 'player-config'
+  | 'inline-state'
+  | 'webrequest'
+  | 'resource-timing'
+  | 'fetch-hook'
+  | 'xhr-hook'
+  | 'iframe'
+  | 'site-adapter'
+  | 'manual';
+
+export type Downloadability = 'direct' | 'assemble' | 'record-only' | 'unsupported' | 'unknown';
+
+export type ValidationState = 'unverified' | 'valid' | 'expired' | 'forbidden' | 'not-found' | 'error';
+
+export type DrmState = 'none' | 'suspected' | 'confirmed' | 'unknown';
+
+export type DiagnosticCode =
+  | 'NO_MEDIA_DOM'
+  | 'WAITING_FOR_PLAYBACK'
+  | 'PERMISSION_REQUIRED'
+  | 'HOOK_ATTACHED_TOO_LATE'
+  | 'MANIFEST_DETECTED'
+  | 'BLOB_MSE'
+  | 'DRM_PROTECTED'
+  | 'EXPIRED_LINK'
+  | 'HTTP_401_403'
+  | 'HTTP_404'
+  | 'NETWORK_ERROR'
+  | 'CORS_OR_HEADER_RESTRICTION'
+  | 'AUDIO_VIDEO_SEPARATE'
+  | 'DOWNLOAD_LIMITATION'
+  | 'LIVE_WINDOW_ONLY';
+
+export type Variant = {
+  id: string;
+  url: string;
+  width?: number;
+  height?: number;
+  bandwidth?: number;
+  codecs?: string;
+  container?: string;
+  audioGroup?: string;
+  subtitleGroup?: string;
+  label?: string;
+};
+
+export type SubtitleTrack = {
+  url: string;
+  language?: string;
+  label?: string;
+  format?: string;
+};
+
+export type AudioTrack = {
+  url?: string;
+  language?: string;
+  label?: string;
+  channels?: string;
+};
+
+export type CandidateRole = 'segment' | 'subtitle' | 'variant';
+
+export type Candidate = {
+  id: string;
+  tabId: number;
+  frameId: number;
+  pageUrl: string;
+  frameUrl?: string;
+  url?: string;
+  sourceType: SourceType;
+  origins: DetectionOrigin[];
+  title?: string;
+  poster?: string;
+  mimeType?: string;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  codecs?: string;
+  variants?: Variant[];
+  subtitles?: SubtitleTrack[];
+  audioTracks?: AudioTrack[];
+  drm: DrmState;
+  downloadability: Downloadability;
+  validation: ValidationState;
+  confidence: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  diagnosticHints: string[];
+  diagnosticCodes: DiagnosticCode[];
+  httpStatus?: number;
+  contentLength?: number;
+  archived: boolean;
+  suppressed: boolean;
+  sawCurrentSrc: boolean;
+  filenameHint?: string;
+  role?: CandidateRole;
+  segmentCount?: number;
+  live?: boolean;
+};
+
+export type DiagnosticItem = {
+  code: DiagnosticCode;
+  title: string;
+  detail: string;
+  action: string;
+  subject?: string;
+};
+
+export type DownloadPhase =
+  | 'discovered'
+  | 'validating'
+  | 'ready'
+  | 'downloading'
+  | 'assembling'
+  | 'remuxing'
+  | 'verifying'
+  | 'completed'
+  | 'paused'
+  | 'retrying'
+  | 'failed'
+  | 'cancelled'
+  | 'unsupported';
+
+export type DownloadTask = {
+  id: string;
+  candidateId: string;
+  state: DownloadPhase;
+  filename?: string;
+  savedPath?: string;
+  bytesReceived?: number;
+  totalBytes?: number;
+  expectedBytes?: number;
+  error?: string;
+  action?: string;
+  browserDownloadId?: number;
+  segmentDone?: number;
+  segmentTotal?: number;
+  updatedAt: number;
+};
+
+export type InaccessibleFrame = {
+  url: string;
+  origin: string;
+  reason: string;
+};
+
+export type PermissionGap = {
+  origin: string;
+  reason: string;
+};
+
+export type TabSession = {
+  tabId: number;
+  pageUrl: string;
+  documentTitle?: string;
+  sessionId: string;
+  documentTimeOrigin: number;
+  hookLate: boolean;
+  topScanned: boolean;
+  hasEmptyMediaElement: boolean;
+  inaccessibleFrames: InaccessibleFrame[];
+  permissionGaps: PermissionGap[];
+  candidates: Candidate[];
+  downloads: DownloadTask[];
+  overflow: boolean;
+  updatedAt: number;
+  diagnostics: DiagnosticItem[];
+};
+
+export type RawObservation = {
+  url?: string;
+  origin: DetectionOrigin;
+  via: string;
+  mimeType?: string;
+  title?: string;
+  poster?: string;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  fromCurrentSrc?: boolean;
+  isBlob?: boolean;
+  mse?: boolean;
+  drm?: DrmState;
+  subtitleTracks?: SubtitleTrack[];
+  httpStatus?: number;
+  linkExpired?: boolean;
+  contentLength?: number;
+  contentLengthExact?: boolean;
+  filenameHint?: string;
+  extraOrigins?: DetectionOrigin[];
+  variants?: Variant[];
+  audioTracks?: AudioTrack[];
+  live?: boolean;
+};
+
+export type ScanBatch = {
+  pageUrl: string;
+  frameUrl: string;
+  hookLate: boolean;
+  documentTitle: string;
+  hasEmptyMediaElement: boolean;
+  observations: RawObservation[];
+  inaccessibleFrames: InaccessibleFrame[];
+};
+
+export type NetworkObservation = {
+  tabId: number;
+  frameId: number;
+  url: string;
+  mimeType?: string;
+  httpStatus?: number;
+  error?: string;
+  redirectUrl?: string;
+  contentLength?: number;
+  linkExpired?: boolean;
+  filenameHint?: string;
+};
+
+export const MAX_CANDIDATES = 5000;
+export const JSON_SCAN_LIMIT = 2 * 1024 * 1024;
+export const API_BODY_LIMIT = 512 * 1024;
+export const OBSERVER_DEBOUNCE_MS = 350;

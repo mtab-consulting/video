@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>HLS с DRM</title>
+</head>
+<body>
+  <p>Плейлист помечен SAMPLE-AES. Ключ не запрашивается.</p>
+  <script>
+    fetch('/media/drm.m3u8').then((response) => response.text()).catch(() => undefined);
+  </script>
+</body>
+</html>

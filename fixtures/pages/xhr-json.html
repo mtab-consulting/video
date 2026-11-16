@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>JSON через XHR</title>
+</head>
+<body>
+  <p>На странице нет video.src. Адрес приходит в XHR.</p>
+  <script>
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/api/xhr-sources.json');
+    xhr.send();
+  </script>
+</body>
+</html>

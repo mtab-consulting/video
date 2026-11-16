@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>JSON через fetch</title>
+</head>
+<body>
+  <p>Плеер получает адрес из JSON.</p>
+  <script>
+    fetch('/api/sources.json').then((response) => response.json()).catch(() => undefined);
+  </script>
+</body>
+</html>

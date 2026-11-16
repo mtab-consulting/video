@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Universal Video Detector</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <h1>Universal Video Detector</h1>
+        <p class="site" id="site" data-testid="site">Сайт не выбран</p>
+      </div>
+      <button type="button" id="open-options" class="icon" title="Настройки">Настройки</button>
+    </header>
+    <p class="status" id="status" data-testid="status">Проверка доступа…</p>
+    <section id="grant-row" class="grant" hidden>
+      <button type="button" id="grant" data-testid="grant-access">Предоставить доступ к этому сайту</button>
+      <p class="hint">Разрешение нужно, чтобы читать медиаэлементы и адреса запросов. История и файлы никуда не отправляются.</p>
+    </section>
+    <div class="actions">
+      <button type="button" id="scan" data-testid="scan">Сканировать</button>
+      <button type="button" id="reload" data-testid="reload-monitoring">Перезагрузить с мониторингом</button>
+    </div>
+    <section id="diagnostics" data-testid="diagnostics"></section>
+    <p id="segments" class="segments" data-testid="segment-count" hidden></p>
+    <section id="list" data-testid="candidate-list"></section>
+    <section id="archived" data-testid="archived-list"></section>
+    <footer>
+      <button type="button" id="copy-report" data-testid="copy-report">Скопировать диагностический отчёт</button>
+      <pre id="report" data-testid="report-json" hidden></pre>
+      <p class="fine">Локальное расширение. Без регистрации, лимитов, телеметрии и обхода DRM.</p>
+    </footer>
+    <script src="popup.js"></script>
+  </body>
+</html>

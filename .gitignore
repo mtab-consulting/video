@@ -1,0 +1,13 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+*.log
+.DS_Store
+fixtures/media/*.mp4
+fixtures/media/*.webm
+fixtures/media/*.ts
+fixtures/media/*.m3u8
+fixtures/media/*.m4s
+fixtures/media/*.vtt
+fixtures/media/*.mpd

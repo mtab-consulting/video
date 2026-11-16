@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>HLS без расширения</title>
+</head>
+<body>
+  <p>Адрес без .m3u8, тип ответа — плейлист.</p>
+  <script>
+    fetch('/media/stream?id=123').then((response) => response.text()).catch(() => undefined);
+  </script>
+</body>
+</html>

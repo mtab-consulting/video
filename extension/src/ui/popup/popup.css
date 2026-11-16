@@ -1,0 +1,204 @@
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: #14202b;
+  background: #f4f7f8;
+}
+
+body {
+  width: 420px;
+  margin: 0;
+  padding: 12px;
+}
+
+h1, h2, p {
+  margin: 0;
+}
+
+h1 {
+  font-size: 16px;
+}
+
+h2 {
+  font-size: 13px;
+  margin: 12px 0 6px;
+}
+
+button, a.button {
+  font: inherit;
+  border: 0;
+  border-radius: 8px;
+  background: #0f766e;
+  color: white;
+  padding: 7px 10px;
+  cursor: pointer;
+}
+
+button.secondary, button.icon {
+  background: #e5eeef;
+  color: #123;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+select {
+  font: inherit;
+  width: 100%;
+  margin-top: 8px;
+}
+
+.top, .actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.actions {
+  margin: 10px 0;
+}
+
+.site, .status, .hint, .fine, .segments {
+  color: #40515f;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.status {
+  margin-top: 6px;
+  font-weight: 650;
+}
+
+.grant, .card, .diagnostic {
+  background: white;
+  border: 1px solid #d5e0e4;
+  border-radius: 10px;
+  padding: 10px;
+  margin-top: 8px;
+}
+
+.diagnostic strong, .card h3 {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+
+.card header {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.facts span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  background: #f3f7f7;
+  border-radius: 999px;
+  padding: 3px 8px;
+  font-size: 12px;
+  color: #40515f;
+}
+
+.facts strong {
+  color: #14202b;
+  font-size: 12px;
+}
+
+.progress {
+  margin-top: 8px;
+}
+
+.progress strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+
+.progress p {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #40515f;
+}
+
+.progress.failed strong,
+.progress.failed p {
+  color: #9f1239;
+}
+
+.progress-track {
+  height: 8px;
+  background: #e5eeef;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: #0f766e;
+  border-radius: inherit;
+}
+
+.progress-fill.unknown {
+  width: 35%;
+  animation: uvd-progress 1.1s ease-in-out infinite;
+}
+
+@keyframes uvd-progress {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(320%); }
+}
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.badge {
+  color: #0f766e;
+  font-weight: 700;
+}
+
+.error {
+  color: #9f1239;
+}
+
+.ok {
+  color: #166534;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+details {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+  background: #101820;
+  color: #e8eef2;
+  padding: 8px;
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.archived {
+  opacity: 0.75;
+}

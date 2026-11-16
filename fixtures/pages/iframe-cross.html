@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>Чужой iframe</title>
+  </head>
+  <body>
+    <p>Плеер открыт с другого origin.</p>
+    <iframe id="player" title="чужой плеер" width="640" height="360"></iframe>
+    <script>
+      const host = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+      document.getElementById('player').src = location.protocol + '//' + host + ':' + location.port + '/pages/player.html';
+    </script>
+  </body>
+</html>

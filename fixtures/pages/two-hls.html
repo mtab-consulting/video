@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Два потока HLS</title>
+</head>
+<body>
+  <p>Два плейлиста и их сегменты.</p>
+  <script>
+    fetch('/media/hls/a/index.m3u8').catch(() => undefined);
+    fetch('/media/hls/b/index.m3u8').catch(() => undefined);
+    for (let index = 0; index < 8; index += 1) {
+      fetch(`/media/hls/a/seg-${index}.ts`).catch(() => undefined);
+      fetch(`/media/hls/b/seg-${index}.ts`).catch(() => undefined);
+    }
+  </script>
+</body>
+</html>

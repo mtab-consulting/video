@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Редирект на другой хост</title>
+</head>
+<body>
+  <p>Медиаадрес уходит на localhost, доступа к нему у расширения нет.</p>
+  <script>
+    fetch('/media/redirect-cdn').catch(() => undefined);
+  </script>
+</body>
+</html>

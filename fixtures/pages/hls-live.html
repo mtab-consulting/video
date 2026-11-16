@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>HLS эфир</title>
+</head>
+<body>
+  <p>Скользящее окно HLS без конца плейлиста.</p>
+  <script>
+    fetch('/media/live.m3u8').then((response) => response.text()).catch(() => undefined);
+  </script>
+</body>
+</html>

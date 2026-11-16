@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ошибки HTTP</title>
+  </head>
+  <body>
+    <video src="/media/protected.mp4" title="Нужна авторизация" preload="auto"></video>
+    <video src="/media/forbidden.mp4" title="Доступ запрещён" preload="auto"></video>
+    <video src="/media/expired.mp4?exp=1000000000" title="Просроченная ссылка" preload="auto"></video>
+  </body>
+</html>

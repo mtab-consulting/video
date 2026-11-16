@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Blob и HLS</title>
+</head>
+<body>
+  <video id="player" controls></video>
+  <script>
+    const video = document.querySelector('#player');
+    const blob = new Blob([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112])], { type: 'video/mp4' });
+    video.src = URL.createObjectURL(blob);
+    fetch('/media/master.m3u8?token=keepme').then((response) => response.text()).catch(() => undefined);
+  </script>
+</body>
+</html>
