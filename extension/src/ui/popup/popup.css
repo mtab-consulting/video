@@ -6,9 +6,17 @@
 }
 
 body {
-  width: 420px;
+  width: auto;
+  min-width: 280px;
+  max-width: 100%;
+  min-height: 100%;
   margin: 0;
   padding: 12px;
+  box-sizing: border-box;
+}
+
+html {
+  height: 100%;
 }
 
 h1, h2, p {
@@ -158,8 +166,36 @@ select {
   0% { transform: translateX(-120%); }
   100% { transform: translateX(320%); }
 }
+
+.download-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  gap: 4px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  background: #e7f4f3;
+  border-radius: 10px;
+}
+
+.download-bar[hidden] { display: none; }
+
+.download-bar span {
   font-size: 12px;
-  line-height: 1.4;
+  color: #134e4a;
+}
+
+#download-fill {
+  height: 10px;
+  width: 0;
+  border-radius: 999px;
+  background: #0f766e;
+}
+
+#download-fill.unknown {
+  width: 40%;
+  animation: uvd-progress 1.1s ease-in-out infinite;
 }
 
 .badge {
@@ -201,4 +237,29 @@ pre {
 
 .archived {
   opacity: 0.75;
+}
+
+.menu { position: relative; }
+
+.menu-panel {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  background: white;
+  border: 1px solid #d5e0e2;
+  border-radius: 8px;
+}
+
+.menu-panel[hidden] { display: none; }
+
+.menu-panel button {
+  background: #e5eeef;
+  color: #123;
+  text-align: left;
 }

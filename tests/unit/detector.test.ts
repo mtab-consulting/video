@@ -3,6 +3,7 @@ import { compareCandidates, describeDownload, formatBytes, formatDuration } from
 import { buildDiagnostics } from '../../extension/src/common/diagnostics';
 import { buildDiagnosticReport, reportContainsSecrets } from '../../extension/src/common/report';
 import { isExpiredUrl, maskUrl, resolveHttpUrl } from '../../extension/src/common/url-utils';
+import type { Candidate } from '../../extension/src/common/types';
 import {
   applyBatch,
   applyNetwork,
@@ -28,6 +29,25 @@ describe('классификация адресов', () => {
     expect(result.sourceType).toBe('hls');
     expect(result.confidence).toBe(90);
     expect(result.downloadability).toBe('assemble');
+  });
+
+  it('распознаёт HLS без расширения, если в адресе есть /hls/', () => {
+    const result = classifyUrl('https://cdn.test/hls/master?token=1', '', { origin: 'resource-timing' });
+    expect(result.sourceType).toBe('hls');
+    expect(result.downloadability).toBe('assemble');
+    expect(result.suppressed).toBe(false);
+  });
+
+  it('считает blob готовым файлом в памяти страницы', () => {
+    const result = classifyUrl('blob:https://site.test/11111111-1111-1111-1111-111111111111', 'video/mp4', { isBlob: true });
+    expect(result.sourceType).toBe('blob-file');
+    expect(result.downloadability).toBe('direct');
+  });
+
+  it('не предлагает скачивание MediaSource', () => {
+    const result = classifyUrl('blob:https://site.test/22222222-2222-2222-2222-222222222222', '', { isBlob: true, mse: true });
+    expect(result.sourceType).toBe('media-source');
+    expect(result.downloadability).toBe('unsupported');
   });
 
   it('распознаёт MPEG-URL без расширения файла', () => {
@@ -128,6 +148,36 @@ describe('кандидаты', () => {
     expect(session.candidates.filter((candidate) => candidate.suppressed)).toHaveLength(200);
   });
 
+  it('оставляет у сменяющегося blob одну актуальную длительность', () => {
+    const session = createSession(7, 'https://www.youtube.com/watch?v=1');
+    const scan = (url: string, durationSec: number, at: number) => applyBatch(session, {
+      pageUrl: 'https://www.youtube.com/watch?v=1',
+      frameUrl: 'https://www.youtube.com/watch?v=1',
+      hookLate: false,
+      documentTitle: 'Ролик',
+      hasEmptyMediaElement: false,
+      inaccessibleFrames: [],
+      observations: [{
+        url,
+        origin: 'dom',
+        via: 'video',
+        isBlob: true,
+        mse: true,
+        fromCurrentSrc: true,
+        durationSec,
+        width: 1280,
+        height: 720,
+        title: 'Ролик',
+      }],
+    }, 0, at);
+    scan('blob:https://www.youtube.com/a', 5114, 7_000);
+    scan('blob:https://www.youtube.com/b', 3058, 7_100);
+    scan('blob:https://www.youtube.com/c', 886, 7_200);
+    const visible = visibleCandidates(session);
+    expect(visible).toHaveLength(1);
+    expect(visible[0]).toMatchObject({ url: 'blob:https://www.youtube.com/c', durationSec: 886 });
+  });
+
   it('помечает прежний ролик прошлой сессией после SPA', () => {
     const session = createSession(3, 'https://example.test/spa');
     applyBatch(session, batch('/old.mp4'), 0, 3_000);
@@ -224,6 +274,37 @@ describe('размер, длительность и порядок', () => {
       { durationSec: undefined, contentLength: 9000, confidence: 90, lastSeenAt: 4 },
     ].sort(compareCandidates);
     expect(ranked.map((item) => item.contentLength)).toEqual([5000, 100, 900, 9000]);
+  });
+
+  it('оставляет только последние архивные карточки', () => {
+    const session = createSession(3, 'https://example.test/watch');
+    for (let index = 0; index < 30; index += 1) {
+      session.candidates.push({
+        id: `old-${index}`,
+        tabId: 3,
+        frameId: 0,
+        pageUrl: session.pageUrl,
+        frameUrl: session.pageUrl,
+        url: `blob:https://example.test/${index}`,
+        sourceType: 'media-source',
+        origins: ['dom'],
+        drm: 'none',
+        downloadability: 'unsupported',
+        validation: 'unverified',
+        confidence: 60,
+        firstSeenAt: index,
+        lastSeenAt: index,
+        diagnosticHints: [],
+        diagnosticCodes: [],
+        archived: true,
+        suppressed: false,
+        sawCurrentSrc: true,
+      } satisfies Candidate);
+    }
+    finalizeSession(session, 100);
+    expect(session.candidates).toHaveLength(24);
+    expect(session.candidates.some((candidate) => candidate.id === 'old-0')).toBe(false);
+    expect(session.candidates.some((candidate) => candidate.id === 'old-29')).toBe(true);
   });
 
   it('показывает длительность и размер по-русски', () => {

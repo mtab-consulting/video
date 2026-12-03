@@ -28,6 +28,7 @@ const state: IsolatedState = (host.__UVD_ISOLATED__ ??= {
 state.resourceSizes ??= new Map<string, number>();
 
 const hookQueue: RawObservation[] = [];
+const pendingBlobs: RawObservation[] = [];
 let hookTimer = 0;
 window.addEventListener('message', (event) => {
   void onPageMessage(event);
@@ -98,6 +99,19 @@ async function onPageMessage(event: MessageEvent): Promise<void> {
     queueHook(data);
     return;
   }
+  if (data.kind === 'blob' && typeof data.url === 'string' && data.url.startsWith('blob:')) {
+    pendingBlobs.push({
+      url: data.url,
+      origin: 'dom',
+      via: 'blob',
+      isBlob: true,
+      mse: data.mse === true,
+      mimeType: typeof data.mime === 'string' && data.mime ? data.mime : undefined,
+      contentLength: typeof data.size === 'number' && data.size > 0 ? data.size : undefined,
+    });
+    scheduleScan();
+    return;
+  }
   if (data.kind !== 'spa') return;
   const href = typeof data.href === 'string' ? data.href : location.href;
   try {
@@ -117,7 +131,7 @@ async function scanAndReport(): Promise<{ ok: boolean }> {
   try {
     const collected = collectFromDocument(document, location.href);
     const inaccessible = await confirmBlockedFrames(collected.inaccessibleFrames);
-    const observations = [...collected.observations, ...resourceObservations()];
+    const observations = [...collected.observations, ...pendingBlobs.splice(0), ...resourceObservations()];
     const batch: ScanBatch = {
       pageUrl: pageUrl(),
       frameUrl: location.href,
@@ -135,14 +149,17 @@ async function scanAndReport(): Promise<{ ok: boolean }> {
     state.scanning = false;
     if (state.scanPending) {
       state.scanPending = false;
-      void scanAndReport();
+      window.clearTimeout(scanTimer);
+      scanTimer = window.setTimeout(() => {
+        void scanAndReport();
+      }, OBSERVER_DEBOUNCE_MS);
     }
   }
 }
 
 async function confirmBlockedFrames(frames: InaccessibleFrame[]): Promise<InaccessibleFrame[]> {
   const blocked: InaccessibleFrame[] = [];
-  for (const frame of frames) {
+  for (const frame of frames.slice(0, 8)) {
     try {
       const response = await browser.runtime.sendMessage({ type: 'HAS_ORIGIN', origin: frame.origin });
       if (isRecord(response) && response.allowed === true) continue;

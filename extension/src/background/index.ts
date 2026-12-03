@@ -1,8 +1,9 @@
 import browser from 'webextension-polyfill';
 import { buildDiagnosticReport } from '../common/report';
 import { formatBytes } from '../common/format';
-import type { AudioTrack, DetectionOrigin, DownloadTask, NetworkObservation, RawObservation, ScanBatch, SubtitleTrack, TabSession, Variant } from '../common/types';
+import type { AudioTrack, Candidate, DetectionOrigin, DownloadTask, NetworkObservation, RawObservation, ScanBatch, SubtitleTrack, TabSession, Variant } from '../common/types';
 import { filenameFor, filenameForAssembled, hostPermissionPattern, isWebPageUrl, originOf } from '../common/url-utils';
+import { editorPageUrl } from '../common/site-sources';
 import {
   applyBatch,
   applyFullLoad,
@@ -17,7 +18,7 @@ import {
   visibleCandidates,
 } from '../discovery/candidate-manager';
 import { classifyUrl } from '../discovery/url-classifier';
-import { fullFileSize } from '../discovery/media-sniff';
+import { fullFileSize, sniffMedia } from '../discovery/media-sniff';
 import { assembleHls } from '../discovery/hls-assemble';
 import { probeMedia } from '../discovery/probe';
 import { canStreamToDisk, openDiskStream } from './stream-store';
@@ -167,6 +168,23 @@ async function flushNetwork(): Promise<void> {
   }
 }
 
+function pinPanel(): void {
+  const chromeApi = (globalThis as { chrome?: { sidePanel?: { setPanelBehavior: (options: { openPanelOnActionClick: boolean }) => Promise<void> } } }).chrome;
+  if (chromeApi?.sidePanel?.setPanelBehavior) {
+    void chromeApi.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined);
+    return;
+  }
+  try {
+    browser.action.onClicked.addListener(() => {
+      const sidebar = (browser as unknown as { sidebarAction?: { open: () => Promise<void>; toggle: () => Promise<void> } }).sidebarAction;
+      if (sidebar?.open) void sidebar.open().catch(() => sidebar.toggle?.());
+      else void sidebar?.toggle?.();
+    });
+  } catch (error) {
+    console.warn('Боковая панель недоступна', error);
+  }
+}
+
 function attachNetworkObservers(): void {
   const filter: browser.WebRequest.RequestFilter = { urls: ['http://*/*', 'https://*/*'] };
   if (!listenerFlags.before) {
@@ -211,7 +229,21 @@ function attachNetworkObservers(): void {
   }
 }
 
+try {
+  browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    void handleMessage(message, sender)
+      .then((response) => sendResponse(response))
+      .catch((error: unknown) => {
+        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
+      });
+    return true;
+  });
+} catch (error) {
+  console.warn('runtime.onMessage недоступен', error);
+}
+
 attachNetworkObservers();
+pinPanel();
 try {
   browser.permissions.onAdded.addListener(() => {
     attachNetworkObservers();
@@ -272,19 +304,6 @@ try {
   console.warn('downloads.onChanged недоступен', error);
 }
 
-try {
-  browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    void handleMessage(message, sender)
-      .then((response) => sendResponse(response))
-      .catch((error: unknown) => {
-        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
-      });
-    return true;
-  });
-} catch (error) {
-  console.warn('runtime.onMessage недоступен', error);
-}
-
 void syncContentScripts();
 
 async function ensureCache(): Promise<void> {
@@ -301,6 +320,36 @@ async function ensureCache(): Promise<void> {
   }
 }
 
+async function openEditorBeside(tabId: number | null, source = '', notice = ''): Promise<Record<string, unknown>> {
+  const url = editorPageUrl(browser.runtime.getURL('editor/index.html'), source, notice);
+  try {
+    const tab = tabId != null ? await browser.tabs.get(tabId) : undefined;
+    const current = tab?.windowId != null ? await browser.windows.get(tab.windowId) : undefined;
+    const width = 1180;
+    const height = Math.max(680, Math.min(current?.height ?? 860, 1100));
+    const screenLeft = current?.left ?? 0;
+    const screenWidth = current?.width ?? 1200;
+    const toTheLeft = screenLeft - width - 12;
+    const left = toTheLeft >= 0 ? toTheLeft : screenLeft + screenWidth + 12;
+    await browser.windows.create({
+      url,
+      type: 'popup',
+      width,
+      height,
+      left: Math.round(left),
+      top: Math.round(current?.top ?? 40),
+    });
+    return { ok: true };
+  } catch {
+    try {
+      await browser.tabs.create({ url });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'Не удалось открыть редактор.' };
+    }
+  }
+}
+
 async function handleMessage(message: unknown, sender: browser.Runtime.MessageSender): Promise<Record<string, unknown>> {
   if (!isRecord(message) || typeof message.type !== 'string') return { ok: false, error: 'Неизвестное сообщение.' };
   switch (message.type) {
@@ -312,18 +361,18 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
     case 'FULL_LOAD': {
       if (sender.frameId !== 0 || sender.tab?.id == null) return { ok: true, ignored: true };
       const timeOrigin = typeof message.timeOrigin === 'number' ? message.timeOrigin : Date.now();
-      const session = await mutate(sender.tab.id, (current) => {
+      await mutate(sender.tab.id, (current) => {
         applyFullLoad(current, timeOrigin);
         if (typeof message.pageUrl === 'string') current.pageUrl = message.pageUrl;
       });
-      return { ok: true, session };
+      return { ok: true };
     }
     case 'SCAN_BATCH': {
       if (sender.tab?.id == null || !isScanBatch(message.batch)) return { ok: false, error: 'Нет вкладки или пакет сканирования повреждён.' };
-      const session = await mutate(sender.tab.id, (current) => {
+      await mutate(sender.tab.id, (current) => {
         applyBatch(current, message.batch as ScanBatch, sender.frameId ?? 0);
       });
-      return { ok: true, session };
+      return { ok: true };
     }
     case 'HOOK_BATCH': {
       if (sender.tab?.id == null || !Array.isArray(message.observations)) return { ok: false, error: 'Нет вкладки или пакет перехвата пуст.' };
@@ -331,23 +380,36 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
       if (observations.length === 0) return { ok: true, ignored: true };
       const pageUrl = typeof message.pageUrl === 'string' ? message.pageUrl : '';
       const frameUrl = typeof message.frameUrl === 'string' ? message.frameUrl : pageUrl;
-      const session = await mutate(sender.tab.id, (current) => {
+      await mutate(sender.tab.id, (current) => {
         applyHookBatch(current, observations, sender.frameId ?? 0, frameUrl, pageUrl);
       });
-      return { ok: true, session };
+      return { ok: true };
     }
     case 'SPA_NAVIGATION': {
       if (sender.tab?.id == null || (sender.frameId ?? 0) !== 0) return { ok: true, ignored: true };
       const href = typeof message.href === 'string' ? message.href : '';
-      const session = await mutate(sender.tab.id, (current) => applySpaNavigation(current, href));
-      return { ok: true, session };
+      await mutate(sender.tab.id, (current) => applySpaNavigation(current, href));
+      return { ok: true };
     }
     case 'RESOLVE_TAB':
       return { ok: true, tabId: await resolveTabId() };
     case 'GET_STATE': {
       const tabId = typeof message.tabId === 'number' ? message.tabId : await resolveTabId();
       if (tabId == null) return { ok: false, error: 'Откройте вкладку с сайтом.' };
-      return { ok: true, tabId, session: await load(tabId), tab: await tabSummary(tabId) };
+      const session = await load(tabId);
+      const now = Date.now();
+      let stale = false;
+      for (const task of session.downloads) {
+        if (task.state === 'validating' && now - task.updatedAt > 12_000) {
+          task.state = 'failed';
+          task.error = 'Проверка источника не завершилась.';
+          task.action = 'Нажмите «Повторить». Целый файл на этом шаге не скачивается.';
+          task.updatedAt = now;
+          stale = true;
+        }
+      }
+      if (stale) await save(session);
+      return { ok: true, tabId, session, tab: await tabSummary(tabId) };
     }
     case 'MONITOR_ORIGIN': {
       const origin = typeof message.origin === 'string' ? message.origin : '';
@@ -483,6 +545,12 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
       cache.clear();
       await browser.storage.session.clear();
       return { ok: true };
+    case 'OPEN_EDITOR':
+      return openEditorBeside(
+        typeof message.tabId === 'number' ? message.tabId : await resolveTabId(),
+        typeof message.source === 'string' ? message.source : '',
+        message.notice === 'mse' ? 'mse' : '',
+      );
     default:
       return { ok: false, error: 'Команда не поддерживается.' };
   }
@@ -500,9 +568,12 @@ async function downloadDirect(tabId: number, candidateId: string): Promise<Downl
     updatedAt: Date.now(),
   });
   if (!candidate?.url) return rememberTask(tabId, failed('Источник больше не найден. Повторите сканирование.', 'Нажмите «Сканировать».'));
+  const running = session.downloads.find((item) => item.candidateId === candidateId && (item.state === 'validating' || item.state === 'downloading' || item.state === 'verifying' || item.state === 'retrying' || item.state === 'assembling'));
+  if (running && (running.state !== 'validating' || Date.now() - running.updatedAt < 12_000)) return running;
   if (candidate.drm === 'confirmed' || candidate.drm === 'suspected') {
     return rememberTask(tabId, failed('Поток помечен как DRM. Прямая загрузка не предлагается.', 'Расширение не обходит защиту и не запрашивает ключи.', 'unsupported'));
   }
+  if (candidate.url.startsWith('blob:')) return downloadPageBlob(tabId, candidate);
   if (candidate.downloadability !== 'direct') {
     return rememberTask(
       tabId,
@@ -597,6 +668,147 @@ async function downloadDirect(tabId: number, candidateId: string): Promise<Downl
     });
   }
   return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+}
+
+type PageBlob =
+  | { ok: true; size: number; type: string; bytes: Uint8Array }
+  | { ok: false; reason: 'mse' | 'empty' | 'too-large' | 'not-blob'; size?: number };
+
+function readPageBlob(url: string): Promise<PageBlob> {
+  const maxBytes = 512 * 1024 * 1024;
+  if (!url.startsWith('blob:')) return Promise.resolve({ ok: false, reason: 'not-blob' });
+  return fetch(url)
+    .then(async (response) => {
+      if (!response.ok) return { ok: false as const, reason: 'mse' as const };
+      const blob = await response.blob();
+      if (blob.size <= 0) return { ok: false as const, reason: 'empty' as const };
+      if (blob.size > maxBytes) return { ok: false as const, reason: 'too-large' as const, size: blob.size };
+      return { ok: true as const, size: blob.size, type: blob.type, bytes: new Uint8Array(await blob.arrayBuffer()) };
+    })
+    .catch(() => ({ ok: false as const, reason: 'mse' as const }));
+}
+
+async function downloadPageBlob(tabId: number, candidate: Candidate): Promise<DownloadTask> {
+  const failed = (error: string, action: string, state: DownloadTask['state'] = 'failed'): DownloadTask => ({
+    id: newTaskId(),
+    candidateId: candidate.id,
+    state,
+    error,
+    action,
+    updatedAt: Date.now(),
+  });
+  if (candidate.sourceType === 'media-source') {
+    return rememberTask(tabId, failed(
+      'В этом blob нет байтов. Плеер использует MediaSource.',
+      'Импорт YouTube в этой сборке выключен. Откройте редактор и выберите свой файл.',
+      'unsupported',
+    ));
+  }
+  const task = failed('', '');
+  task.state = 'downloading';
+  task.error = undefined;
+  task.action = 'Читаем файл из памяти страницы.';
+  task.filename = filenameFor(candidate.title || 'video', undefined, candidate.mimeType);
+  await rememberTask(tabId, task);
+  let read: PageBlob | undefined;
+  try {
+    const results = await executeInPage(tabId, candidate.url || '');
+    read = results.find((item) => item?.ok) ?? results.find((item) => item && !item.ok);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await updateDownload(tabId, task.id, (current) => {
+      current.state = 'failed';
+      current.error = `Страница не отдала blob: ${message}`;
+      current.action = 'Оставьте вкладку открытой и нажмите «Повторить».';
+      current.updatedAt = Date.now();
+    });
+    return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+  }
+  if (!read || !read.ok) {
+    const reason = read?.reason;
+    const error = reason === 'too-large'
+      ? 'Файл в памяти больше 512 МБ. Расширение не может протащить его целиком.'
+      : reason === 'empty'
+        ? 'Blob пустой.'
+        : 'В этом blob нет байтов. Плеер использует MediaSource, а не готовый ролик.';
+    const action = reason === 'too-large'
+      ? 'Сохраните ролик средствами сайта, если он это позволяет.'
+      : 'Импорт YouTube в этой сборке выключен. Откройте редактор и выберите свой файл.';
+    await updateDownload(tabId, task.id, (current) => {
+      current.state = reason === 'mse' || reason === 'empty' ? 'unsupported' : 'failed';
+      current.error = error;
+      current.action = action;
+      current.updatedAt = Date.now();
+    });
+    return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+  }
+  const bytes = read.bytes instanceof Uint8Array ? read.bytes : null;
+  if (!bytes || bytes.byteLength === 0) {
+    await updateDownload(tabId, task.id, (current) => {
+      current.state = 'failed';
+      current.error = 'Браузер не передал байты файла из страницы.';
+      current.action = 'Оставьте вкладку открытой и нажмите «Повторить».';
+      current.updatedAt = Date.now();
+    });
+    return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+  }
+  const sniffed = sniffMedia(bytes, read.type || candidate.mimeType);
+  const mime = sniffed.mime || read.type || candidate.mimeType;
+  const mediaMime = Boolean(mime && /^(video|audio)\//i.test(mime));
+  if (!sniffed.ok && !mediaMime) {
+    await updateDownload(tabId, task.id, (current) => {
+      current.state = 'failed';
+      current.error = 'В blob нет распознаваемого видео или звука.';
+      current.action = sniffed.reason;
+      current.updatedAt = Date.now();
+    });
+    return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+  }
+  const filename = filenameFor(candidate.title || 'video', undefined, mime);
+  await updateDownload(tabId, task.id, (current) => {
+    current.filename = filename;
+    current.totalBytes = bytes.byteLength;
+    current.expectedBytes = bytes.byteLength;
+    current.updatedAt = Date.now();
+  });
+  try {
+    await saveBlob(tabId, task.id, bytes, filename, mime);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await updateDownload(tabId, task.id, (current) => {
+      current.state = 'failed';
+      current.error = message;
+      current.action = 'Нажмите «Повторить». Вкладка со страницей должна оставаться открытой.';
+      current.updatedAt = Date.now();
+    });
+  }
+  return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+}
+
+async function executeInPage(tabId: number, url: string): Promise<Array<PageBlob | undefined>> {
+  const read = (results: Array<{ result?: unknown }>): Array<PageBlob | undefined> =>
+    results.map((item) => isPageBlob(item.result) ? item.result : undefined);
+  try {
+    return read(await browser.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      world: 'MAIN',
+      func: readPageBlob,
+      args: [url],
+    }));
+  } catch {
+    return read(await browser.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: readPageBlob,
+      args: [url],
+    }));
+  }
+}
+
+function isPageBlob(value: unknown): value is PageBlob {
+  if (!value || typeof value !== 'object' || !('ok' in value)) return false;
+  const record = value as { ok?: unknown; reason?: unknown; bytes?: unknown };
+  if (record.ok === true) return record.bytes instanceof Uint8Array;
+  return record.ok === false && typeof record.reason === 'string';
 }
 
 async function downloadHls(tabId: number, candidateId: string, variantUrl?: string): Promise<DownloadTask> {

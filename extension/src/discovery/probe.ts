@@ -14,6 +14,10 @@ export type ProbeResult = {
   container?: string;
 };
 
+const PROBE_HEAD_MS = 8_000;
+const PROBE_BODY_MS = 2_000;
+const SMALL_BODY = 64 * 1024;
+
 export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<ProbeResult> {
   if (url.startsWith('blob:') || url.startsWith('data:')) {
     return {
@@ -34,6 +38,8 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
     };
   }
 
+  const controller = new AbortController();
+  const headTimer = setTimeout(() => controller.abort(), PROBE_HEAD_MS);
   let response: Response;
   try {
     response = await fetchImpl(url, {
@@ -42,8 +48,19 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
       credentials: 'include',
       redirect: 'follow',
       cache: 'no-store',
+      signal: controller.signal,
     });
   } catch (error) {
+    clearTimeout(headTimer);
+    if (controller.signal.aborted) {
+      return {
+        ok: false,
+        validation: 'error',
+        code: 'NETWORK_ERROR',
+        message: 'Сервер не прислал заголовки файла за 8 секунд.',
+        action: 'Повторите попытку. Если ролик на странице идёт, ссылка могла устареть: запустите воспроизведение ещё раз.',
+      };
+    }
     const cause = error instanceof Error ? error.message : String(error);
     return {
       ok: false,
@@ -57,7 +74,9 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
   const status = response.status;
   const mime = (response.headers.get('content-type') || '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
   const expiredHeader = (response.headers.get('x-link-expired') || '').toLowerCase() === 'true';
+  const declaredLength = contentLengthOf(response.headers, status);
   if (expiredHeader || (status === 403 && isExpiredUrl(url, now)) || status === 410) {
+    finishProbe(controller, headTimer);
     return {
       ok: false,
       validation: 'expired',
@@ -69,6 +88,7 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
     };
   }
   if (status === 401 || status === 403) {
+    finishProbe(controller, headTimer);
     return {
       ok: false,
       validation: 'forbidden',
@@ -80,6 +100,7 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
     };
   }
   if (status === 404) {
+    finishProbe(controller, headTimer);
     return {
       ok: false,
       validation: 'not-found',
@@ -91,6 +112,7 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
     };
   }
   if (status >= 400 || status === 0) {
+    finishProbe(controller, headTimer);
     return {
       ok: false,
       validation: 'error',
@@ -101,8 +123,43 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
       action: 'Повторите попытку. Если ошибка сохраняется, источник сейчас недоступен.',
     };
   }
+  if (mime.startsWith('text/html') || mime.startsWith('application/xhtml')) {
+    finishProbe(controller, headTimer);
+    return {
+      ok: false,
+      validation: 'error',
+      code: 'CORS_OR_HEADER_RESTRICTION',
+      status,
+      mime,
+      message: 'Сервер вернул HTML-страницу вместо видеофайла. Скачивание остановлено, чтобы не сохранить страницу под видом ролика.',
+      action: 'Сервер отдал HTML вместо видео. Скачивание отменено. Запустите ролик и повторите, пока ссылка действительна.',
+    };
+  }
 
-  const bytes = await readPrefix(response, 32);
+  const headerLength = Number(response.headers.get('content-length'));
+  const smallBody = status === 206 || (Number.isFinite(headerLength) && headerLength > 0 && headerLength <= SMALL_BODY);
+  if (!smallBody) {
+    void response.body?.cancel().catch(() => undefined);
+    finishProbe(controller, headTimer);
+    return decisionFromHeaders(status, mime, declaredLength);
+  }
+
+  let bytes: Uint8Array | null = null;
+  const bodyTimer = setTimeout(() => controller.abort(), PROBE_BODY_MS);
+  try {
+    bytes = await Promise.race([
+      readPrefix(response, 32),
+      new Promise<null>((resolve) => {
+        controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+      }),
+    ]);
+  } catch {
+    bytes = null;
+  } finally {
+    finishProbe(controller, headTimer, bodyTimer);
+  }
+  if (!bytes || bytes.length === 0) return decisionFromHeaders(status, mime, declaredLength);
+
   const sniff = sniffMedia(bytes, mime);
   if (!sniff.ok) {
     return {
@@ -122,10 +179,39 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
     validation: 'valid',
     status,
     mime: sniff.mime || mime,
-    contentLength: contentLengthOf(response.headers, status),
+    contentLength: declaredLength,
     container: sniff.container,
     message: sniff.reason,
     action: 'Файл подтверждён, можно сохранять.',
+  };
+}
+
+function finishProbe(controller: AbortController, ...timers: Array<ReturnType<typeof setTimeout>>): void {
+  for (const timer of timers) clearTimeout(timer);
+  controller.abort();
+}
+
+function decisionFromHeaders(status: number, mime: string, contentLength?: number): ProbeResult {
+  const media = mime.startsWith('video/') || mime.startsWith('audio/') || mime === 'application/vnd.apple.mpegurl' || mime === 'application/dash+xml' || mime === 'application/x-mpegurl';
+  if (media) {
+    return {
+      ok: true,
+      validation: 'valid',
+      status,
+      mime,
+      contentLength,
+      message: 'Сервер не отдал начало отдельно. Тип ответа указывает на медиа, поэтому файл целиком на проверке не скачивается.',
+      action: 'Файл подтверждён по заголовкам, можно сохранять.',
+    };
+  }
+  return {
+    ok: false,
+    validation: 'error',
+    status,
+    mime,
+    code: 'NETWORK_ERROR',
+    message: 'Сервер начал отдавать весь файл и не подтвердил, что это видео.',
+    action: 'Запустите воспроизведение и повторите. Проверка не скачивает ролик целиком.',
   };
 }
 

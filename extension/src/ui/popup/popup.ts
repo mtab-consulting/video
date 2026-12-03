@@ -2,9 +2,14 @@ import browser from 'webextension-polyfill';
 import type { Candidate, DiagnosticItem, DownloadTask, TabSession } from '../../common/types';
 import { compareVisible, describeDownload, formatBytes, formatDuration, formatOrigins } from '../../common/format';
 import { isWebPageUrl, maskUrl, pathnameOf } from '../../common/url-utils';
+import { playerKeepsBytes } from '../../common/diagnostics';
+import { siteSources } from '../../common/site-sources';
 
 let tabId: number | null = null;
 let origin = '';
+let latestSession: TabSession | undefined;
+let refreshFlight: Promise<void> | null = null;
+let refreshAgain = false;
 
 const siteNode = document.querySelector<HTMLElement>('#site')!;
 const statusNode = document.querySelector<HTMLElement>('#status')!;
@@ -31,6 +36,31 @@ document.querySelector('#scan')?.addEventListener('click', () => {
   void scan();
 });
 
+const cutButton = document.querySelector<HTMLButtonElement>('#open-editor');
+const cutPanel = document.querySelector<HTMLElement>('#cut-panel');
+cutButton?.addEventListener('click', () => {
+  const sources = siteSources(latestSession);
+  if (!cutPanel || sources.length < 2) {
+    void openEditor(sources[0]?.url ?? '');
+    return;
+  }
+  cutPanel.replaceChildren();
+  for (const source of sources) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.textContent = source.title;
+    item.addEventListener('click', () => {
+      cutPanel.hidden = true;
+      cutButton?.setAttribute('aria-expanded', 'false');
+      void openEditor(source.url);
+    });
+    cutPanel.append(item);
+  }
+  const open = cutPanel.hidden;
+  cutPanel.hidden = !open;
+  cutButton?.setAttribute('aria-expanded', String(open));
+});
+
 document.querySelector('#copy-report')?.addEventListener('click', () => {
   void copyReport();
 });
@@ -55,11 +85,24 @@ async function init(): Promise<void> {
 }
 
 async function refresh(): Promise<void> {
-  try {
-    await draw();
-  } catch (error) {
-    showFailure(error);
+  if (refreshFlight) {
+    refreshAgain = true;
+    return refreshFlight;
   }
+  refreshFlight = (async () => {
+    try {
+      await draw();
+    } catch (error) {
+      showFailure(error);
+    } finally {
+      refreshFlight = null;
+      if (refreshAgain) {
+        refreshAgain = false;
+        void refresh();
+      }
+    }
+  })();
+  return refreshFlight;
 }
 
 async function draw(): Promise<void> {
@@ -69,18 +112,21 @@ async function draw(): Promise<void> {
   }
   if (tabId == null) {
     statusNode.textContent = 'Откройте вкладку с сайтом и нажмите кнопку расширения.';
+    renderDownloadBar(undefined);
     return;
   }
-  const response = await send<{ session?: TabSession; tab?: { url?: string; title?: string }; error?: string }>({
+  const response = await send<{ ok?: boolean; session?: TabSession; tab?: { url?: string; title?: string }; error?: string }>({
     type: 'GET_STATE',
     tabId,
   });
+  if (response.ok === false && !response.session && !response.tab) return;
   const url = response.tab?.url;
   if (!isWebPageUrl(url)) {
     origin = '';
     siteNode.textContent = 'Эта вкладка не является обычной веб-страницей.';
     statusNode.textContent = 'Откройте http(s)-страницу с видео.';
     grantRow.hidden = true;
+    renderDownloadBar(undefined);
     return;
   }
   origin = new URL(url!).origin;
@@ -92,17 +138,20 @@ async function draw(): Promise<void> {
     diagnosticsNode.replaceChildren();
     listNode.replaceChildren();
     archivedNode.replaceChildren();
+    renderDownloadBar(undefined);
     return;
   }
   render(response.session);
 }
 
 function render(session: TabSession | undefined): void {
+  latestSession = session;
   const visible = (session?.candidates ?? []).filter((candidate) => !candidate.archived && !candidate.suppressed).sort(compareVisible);
   const archived = (session?.candidates ?? []).filter((candidate) => candidate.archived && !candidate.suppressed).sort(compareVisible);
   const segments = (session?.candidates ?? []).filter((candidate) => candidate.suppressed && !candidate.archived).length;
   const monitoring = session?.hookLate ? 'наблюдение подключено с опозданием' : 'мониторинг активен';
   statusNode.textContent = `${monitoring} · ${visible.length} источников`;
+  renderDownloadBar(session);
   diagnosticsNode.replaceChildren();
   for (const item of session?.diagnostics ?? []) diagnosticsNode.append(renderDiagnostic(item));
   segmentsNode.hidden = segments === 0;
@@ -113,9 +162,10 @@ function render(session: TabSession | undefined): void {
   }
   for (const candidate of visible) listNode.append(renderCandidate(candidate, session));
   archivedNode.replaceChildren();
-  if (archived.length > 0) {
-    archivedNode.append(heading('Прошлая сессия'));
-    for (const candidate of archived) archivedNode.append(renderCandidate(candidate, session));
+  const shownArchived = archived.slice(0, 24);
+  if (shownArchived.length > 0) {
+    archivedNode.append(heading(archived.length > shownArchived.length ? `Прошлая сессия · ${shownArchived.length} из ${archived.length}` : 'Прошлая сессия'));
+    for (const candidate of shownArchived) archivedNode.append(renderCandidate(candidate, session));
   }
 }
 
@@ -214,7 +264,17 @@ function renderCandidate(candidate: Candidate, session: TabSession | undefined):
   }
   if (task && task.state !== 'failed' && task.state !== 'unsupported' && task.state !== 'cancelled') card.append(renderProgress(task));
 
-  if (canDownload(candidate)) {
+  if (candidate.sourceType === 'media-source' || (playerKeepsBytes(session?.pageUrl ?? '') && (candidate.url || '').startsWith('blob:'))) {
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.textContent = 'Открыть редактор';
+    open.addEventListener('click', () => {
+      void openEditor('', 'mse');
+    });
+    card.append(open);
+  }
+
+  if (canDownload(candidate, session)) {
     const button = document.createElement('button');
     button.type = 'button';
     button.dataset.testid = 'download';
@@ -316,6 +376,26 @@ function fact(label: string, value: string): HTMLElement {
   return node;
 }
 
+function renderDownloadBar(session: TabSession | undefined): void {
+  const bar = document.querySelector<HTMLElement>('#download-bar');
+  const fill = document.querySelector<HTMLElement>('#download-fill');
+  const label = document.querySelector<HTMLElement>('#download-label');
+  if (!bar || !fill || !label) return;
+  const active = (session?.downloads ?? []).filter((task) => busy(task.state));
+  if (active.length === 0) {
+    bar.hidden = true;
+    return;
+  }
+  const task = active[0]!;
+  const view = describeDownload(task);
+  bar.hidden = false;
+  bar.setAttribute('aria-valuenow', String(view.percent ?? 0));
+  fill.style.width = `${view.percent ?? 100}%`;
+  fill.classList.toggle('unknown', view.percent == null);
+  const extra = active.length > 1 ? ` Ещё загрузок: ${active.length - 1}.` : '';
+  label.textContent = `${view.title}. ${view.detail}${extra}`;
+}
+
 function renderProgress(task: DownloadTask): HTMLElement {
   if (task.state === 'completed') {
     const ok = document.createElement('p');
@@ -404,17 +484,28 @@ function canAssemble(candidate: Candidate): boolean {
   );
 }
 
-function canDownload(candidate: Candidate): boolean {
-  return (
-    !candidate.archived &&
-    !candidate.suppressed &&
-    candidate.downloadability === 'direct' &&
-    candidate.drm !== 'confirmed' &&
-    candidate.drm !== 'suspected' &&
-    candidate.validation !== 'forbidden' &&
-    candidate.validation !== 'expired' &&
-    candidate.validation !== 'not-found'
-  );
+function canDownload(candidate: Candidate, session: TabSession | undefined): boolean {
+  if (
+    candidate.archived ||
+    candidate.suppressed ||
+    candidate.drm === 'confirmed' ||
+    candidate.drm === 'suspected' ||
+    candidate.validation === 'forbidden' ||
+    candidate.validation === 'expired' ||
+    candidate.validation === 'not-found'
+  ) return false;
+  if ((candidate.url || '').startsWith('blob:')) {
+    if (candidate.sourceType !== 'blob-file') return false;
+    const network = (session?.candidates ?? []).some((item) =>
+      !item.archived
+      && !item.suppressed
+      && (item.url || '').startsWith('http')
+      && (item.sourceType === 'hls' || item.sourceType === 'dash' || item.sourceType === 'direct')
+      && (item.downloadability === 'direct' || item.downloadability === 'assemble'),
+    );
+    return !network;
+  }
+  return candidate.downloadability === 'direct';
 }
 
 function problemTone(candidate: Candidate, task: DownloadTask | undefined): string {
@@ -438,9 +529,12 @@ function problemText(candidate: Candidate, task: DownloadTask | undefined, sessi
   }
   if (candidate.sourceType === 'media-source' || (candidate.url || '').startsWith('blob:')) {
     const manifest = session?.candidates.some((item) => !item.archived && !item.suppressed && (item.sourceType === 'hls' || item.sourceType === 'dash'));
-    return manifest
-      ? 'Плеер держит ролик в памяти. Рядом уже найден сетевой манифест.'
-      : 'Это blob/MediaSource, а не файл. Запустите воспроизведение, чтобы поймать m3u8 или mpd.';
+    if (manifest) return 'Плеер держит ролик в памяти. Рядом уже найден сетевой манифест.';
+    if (candidate.sourceType === 'media-source' || playerKeepsBytes(session?.pageUrl ?? '')) {
+      return 'В этом blob нет байтов: плеер держит MediaSource и только рисует кадр. Импорт YouTube в этой сборке выключен до правовой проверки. Нарезать можно свой файл: кнопка ниже открывает редактор, там «Файл…».';
+    }
+    if (canDownload(candidate, session)) return 'Это файл в памяти страницы. Нажмите «Скачать».';
+    return 'Плеер держит ролик в памяти (blob). Это не файл. Перезагрузите с мониторингом и запустите воспроизведение: на части сайтов появится m3u8, mpd или MP4.';
   }
   if (candidate.sourceType === 'hls' && candidate.downloadability === 'assemble') {
     const variants = candidate.variants?.length ? ` Качеств: ${candidate.variants.length}.` : '';
@@ -521,15 +615,30 @@ function showFailure(error: unknown): void {
   if (statusNode) statusNode.textContent = message;
 }
 
+function openEditor(source: string, notice = ''): Promise<void> {
+  return send<{ ok?: boolean; error?: string }>({ type: 'OPEN_EDITOR', tabId, source, notice }).then((response) => {
+    if (response?.ok === false && response.error) statusNode.textContent = response.error;
+  });
+}
+
 async function send<T>(message: Record<string, unknown>): Promise<T> {
+  let timer = 0;
+  const timeout = new Promise<T>((resolve) => {
+    timer = window.setTimeout(() => {
+      statusNode.textContent = 'Фоновая страница не отвечает. На странице расширений нажмите «Обновить» у Universal Video Detector.';
+      resolve({ ok: false } as T);
+    }, 4000);
+  });
   try {
-    const response = await browser.runtime.sendMessage(message);
+    const response = await Promise.race([browser.runtime.sendMessage(message), timeout]);
+    window.clearTimeout(timer);
     if (response == null) {
       statusNode.textContent = 'Фоновая страница не ответила. На странице расширений нажмите «Обновить» у Universal Video Detector.';
       return { ok: false } as T;
     }
     return response as T;
   } catch (error) {
+    window.clearTimeout(timer);
     statusNode.textContent = error instanceof Error ? error.message : String(error);
     return { ok: false } as T;
   }

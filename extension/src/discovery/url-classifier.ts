@@ -40,11 +40,27 @@ function mimeKind(mime: string): UrlKind | null {
 }
 
 function extensionKind(url: string): UrlKind | null {
-  if (HLS_EXT.test(url)) return 'hls';
-  if (DASH_EXT.test(url)) return 'dash';
   if (SEGMENT_EXT.test(url)) return 'segment';
   if (SUBTITLE_EXT.test(url)) return 'subtitle';
+  if (HLS_EXT.test(url) || playlistHint(url) === 'hls') return 'hls';
+  if (DASH_EXT.test(url) || playlistHint(url) === 'dash') return 'dash';
   if (DIRECT_EXT.test(url)) return 'direct';
+  return null;
+}
+
+function playlistHint(url: string): 'hls' | 'dash' | null {
+  let path = url.toLowerCase();
+  let query = '';
+  try {
+    const parsed = new URL(url);
+    path = parsed.pathname.toLowerCase();
+    query = parsed.search.toLowerCase();
+  } catch {
+    /* Сравниваем сырую строку. */
+  }
+  const haystack = `${path}${query}`;
+  if (/m3u8|mpegurl/.test(haystack) || /\/hls\/|type=hls|format=hls/.test(haystack)) return 'hls';
+  if (/\.mpd\b|dash\+xml|\/dash\/|type=dash|format=mpd/.test(haystack)) return 'dash';
   return null;
 }
 
@@ -91,7 +107,7 @@ export function classifyUrl(url: string, mime = '', options: ClassifyOptions = {
     if (options.mse) {
       return { relevant: true, sourceType: 'media-source', confidence: 60, suppressed: false, downloadability: 'unsupported', kind: 'mse' };
     }
-    return { relevant: true, sourceType: 'blob-file', confidence: 50, suppressed: false, downloadability: 'unknown', kind: 'blob' };
+    return { relevant: true, sourceType: 'blob-file', confidence: 50, suppressed: false, downloadability: 'direct', kind: 'blob' };
   }
 
   const byMime = mimeKind(mime);

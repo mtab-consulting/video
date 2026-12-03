@@ -5,10 +5,13 @@
   host[FLAG] = true;
 
   const BODY_LIMIT = 512 * 1024;
+  const JSON_READ_LIMIT = 96 * 1024;
   const urls = new WeakMap<XMLHttpRequest, string>();
   const queue: Array<Record<string, unknown>> = [];
   let stopped = false;
   let installed = false;
+  let reads = 0;
+  let bootAttempts = 0;
 
   const boot = (): void => {
     if (stopped) return;
@@ -17,8 +20,9 @@
       installed = true;
     }
     flush();
-    if (!document.documentElement?.getAttribute('data-uvd-nonce')) {
-      window.setTimeout(boot, 15);
+    bootAttempts += 1;
+    if (!document.documentElement?.getAttribute('data-uvd-nonce') && bootAttempts < 25) {
+      window.setTimeout(boot, 200);
     }
   };
 
@@ -59,6 +63,28 @@
     window.addEventListener('hashchange', () => post({ kind: 'spa', href: window.location.href, mode: 'hashchange' }));
     wrapFetch();
     wrapXhr();
+    wrapObjectUrl();
+  };
+
+  const wrapObjectUrl = (): void => {
+    const original = URL.createObjectURL;
+    URL.createObjectURL = function (object: Blob | MediaSource): string {
+      const url = original.call(URL, object);
+      const mse = typeof MediaSource !== 'undefined' && object instanceof MediaSource;
+      const file = typeof Blob !== 'undefined' && object instanceof Blob;
+      const mime = file ? object.type : '';
+      const media = mse || mime === '' || /^(video|audio)\//i.test(mime) || mime === 'application/octet-stream';
+      if (media) {
+        post({
+          kind: 'blob',
+          url,
+          mse,
+          mime,
+          size: file ? object.size : 0,
+        });
+      }
+      return url;
+    };
   };
 
   const requestUrlOf = (input: RequestInfo | URL): string => {
@@ -73,31 +99,39 @@
 
   const interesting = (url: string, mime: string): boolean =>
     /\.(m3u8|mpd|mp4|m4v|mov|webm|ogv|ogg|mp3|m4a|aac|ts|m4s|cmfv|cmfa)(?=[?#]|$)/i.test(url) ||
+    /m3u8|mpegurl|\/hls\/|\/dash\/|type=hls|format=hls|type=dash|format=mpd/i.test(url) ||
     /mpegurl|dash\+xml|video\/|audio\/|mp2t|iso\.segment/i.test(mime);
 
   const shouldRead = (url: string, mime: string, lengthHeader: string | null): boolean => {
     const length = Number(lengthHeader);
-    if (Number.isFinite(length) && length > BODY_LIMIT) return false;
-    return /json|mpegurl|dash\+xml|text\/plain|\+xml|application\/xml/i.test(mime) || /\.(m3u8|mpd|json)(?=[?#]|$)/i.test(url);
+    const playlist = /mpegurl|dash\+xml/i.test(mime)
+      || /\.(m3u8|mpd)(?=[?#]|$)/i.test(url)
+      || /m3u8|mpegurl|\/hls\/|\/dash\/|type=hls|format=hls|type=dash|format=mpd/i.test(url);
+    if (playlist) return !Number.isFinite(length) || length <= BODY_LIMIT;
+    const json = /json|text\/plain|\+xml|application\/xml|octet-stream/i.test(mime) || /\.json(?=[?#]|$)/i.test(url);
+    if (!json) return false;
+    return !Number.isFinite(length) || length <= JSON_READ_LIMIT;
   };
 
   const worthText = (url: string, mime: string, text: string): boolean =>
     interesting(url, mime) || text.includes('#EXTM3U') || text.includes('<MPD') || /"file"|"src"|"hls"|"manifest"/i.test(text);
 
-  const readLimited = async (response: Response): Promise<string | undefined> => {
+  const readLimited = async (response: Response, limit: number): Promise<string | undefined> => {
+    if (reads >= 2) return undefined;
+    reads += 1;
     try {
       const reader = response.clone().body?.getReader();
       if (!reader) return undefined;
       const chunks: Uint8Array[] = [];
       let total = 0;
-      while (total < BODY_LIMIT) {
+      while (total < limit) {
         const step = await reader.read();
         if (step.done) break;
         chunks.push(step.value);
         total += step.value.byteLength;
       }
       await reader.cancel().catch(() => undefined);
-      const bytes = new Uint8Array(Math.min(total, BODY_LIMIT));
+      const bytes = new Uint8Array(Math.min(total, limit));
       let offset = 0;
       for (const chunk of chunks) {
         const slice = chunk.subarray(0, bytes.length - offset);
@@ -108,6 +142,8 @@
       return new TextDecoder().decode(bytes);
     } catch {
       return undefined;
+    } finally {
+      reads -= 1;
     }
   };
 
@@ -135,7 +171,8 @@
           void (async () => {
             const mime = response.headers.get('content-type') || '';
             const finalUrl = response.url || requested;
-            const text = shouldRead(finalUrl, mime, response.headers.get('content-length')) ? await readLimited(response) : undefined;
+            const limit = /mpegurl|dash\+xml/i.test(mime) || /\.(m3u8|mpd)(?=[?#]|$)/i.test(finalUrl) ? BODY_LIMIT : JSON_READ_LIMIT;
+            const text = shouldRead(finalUrl, mime, response.headers.get('content-length')) ? await readLimited(response, limit) : undefined;
             reportNet('fetch', requested, mime, response.status, text);
             if (finalUrl && finalUrl !== requested) reportNet('fetch', finalUrl, mime, response.status);
           })().catch(() => undefined);
@@ -171,8 +208,8 @@
         let text = '';
         if (shouldRead(url, mime, safeLength(this))) {
           try {
-            if (this.responseType === '' || this.responseType === 'text') text = this.responseText || '';
-            else if (this.responseType === 'json' && this.response && typeof this.response === 'object') text = JSON.stringify(this.response);
+            if (this.responseType === '' || this.responseType === 'text') text = (this.responseText || '').slice(0, JSON_READ_LIMIT);
+            else if (this.responseType === 'json' && this.response && typeof this.response === 'object') text = JSON.stringify(this.response).slice(0, JSON_READ_LIMIT);
           } catch {
             text = '';
           }

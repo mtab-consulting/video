@@ -18,6 +18,15 @@ const ORDER: DiagnosticCode[] = [
   'NO_MEDIA_DOM',
 ];
 
+export function playerKeepsBytes(pageUrl: string): boolean {
+  try {
+    const host = new URL(pageUrl).hostname;
+    return host === 'youtu.be' || /(^|\.)youtube\.com$/.test(host) || /(^|\.)youtube-nocookie\.com$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
 function hostOf(origin: string): string {
   try {
     return new URL(origin).host;
@@ -111,15 +120,20 @@ export function buildDiagnostics(session: TabSession): DiagnosticItem[] {
 
   const manifestFound = visible.some((candidate) => candidate.sourceType === 'hls' || candidate.sourceType === 'dash');
   if (visible.some((candidate) => candidate.sourceType === 'media-source' || (candidate.url ?? '').startsWith('blob:'))) {
+    const closed = !manifestFound && playerKeepsBytes(session.pageUrl);
     items.push({
       code: 'BLOB_MSE',
       title: 'Плеер использует blob или MediaSource',
       detail: manifestFound
         ? 'currentSrc указывает на blob:. Это память плеера, а не файл. Сетевой манифест уже есть в списке.'
-        : 'currentSrc указывает на blob:. Это не готовый файл. Если это MediaSource, байты нужно искать в сетевом манифесте, а не скачивать blob URI.',
+        : closed
+          ? 'currentSrc указывает на blob:. Это память плеера YouTube. Страница не отдаёт файл, m3u8 или mpd.'
+          : 'currentSrc указывает на blob:. Это не готовый файл. Сами байты бывают в сетевом манифесте, а не в blob URI.',
       action: manifestFound
         ? 'Ориентируйтесь на карточку HLS или DASH. Blob URI скачивать не нужно.'
-        : 'Запустите воспроизведение и перезагрузите страницу с мониторингом, чтобы поймать m3u8, mpd или прямой MP4/WebM.',
+        : closed
+          ? 'В blob нет байтов, это MediaSource. Импорт YouTube в этой сборке выключен. Откройте редактор и выберите свой файл.'
+          : 'Если в списке только blob и это готовый файл в памяти страницы, нажмите «Скачать». Иначе перезагрузите с мониторингом: на части сайтов появится m3u8, mpd или MP4.',
     });
   }
 

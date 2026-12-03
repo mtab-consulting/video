@@ -51,8 +51,20 @@ export function createSession(tabId: number, pageUrl = ''): TabSession {
   };
 }
 
+const ARCHIVED_KEEP = 24;
+
 export function finalizeSession(session: TabSession, now = Date.now()): TabSession {
   session.updatedAt = now;
+  const archived = session.candidates.filter((candidate) => candidate.archived);
+  if (archived.length > ARCHIVED_KEEP) {
+    const drop = new Set(
+      archived
+        .sort((a, b) => a.lastSeenAt - b.lastSeenAt)
+        .slice(0, archived.length - ARCHIVED_KEEP)
+        .map((candidate) => candidate.id),
+    );
+    session.candidates = session.candidates.filter((candidate) => !drop.has(candidate.id));
+  }
   session.diagnostics = buildDiagnostics(session);
   return session;
 }
@@ -92,6 +104,7 @@ export function applyBatch(session: TabSession, batch: ScanBatch, frameId: numbe
   for (const observation of batch.observations) {
     applyObservation(session, observation, frameId, batch.frameUrl, batch.documentTitle, now);
   }
+  retireStaleBlobPlayers(session, frameId, batch.observations);
   regroup(session);
 }
 
@@ -275,6 +288,21 @@ function applyObservation(
 
   addHint(candidate, hintFor(observation, candidate.sourceType));
   if (candidate.suppressed) addHint(candidate, 'Сегмент или субтитры не показаны как отдельный ролик.');
+}
+
+function retireStaleBlobPlayers(session: TabSession, frameId: number, observations: RawObservation[]): void {
+  const live = new Set(
+    observations
+      .map((observation) => observation.url?.trim() || '')
+      .filter((url) => url.startsWith('blob:')),
+  );
+  if (live.size === 0) return;
+  for (const candidate of session.candidates) {
+    if (candidate.frameId !== frameId || candidate.archived) continue;
+    if (candidate.sourceType !== 'media-source' && candidate.sourceType !== 'blob-file') continue;
+    if (!candidate.url?.startsWith('blob:') || live.has(candidate.url)) continue;
+    candidate.archived = true;
+  }
 }
 
 export function regroup(session: TabSession): void {

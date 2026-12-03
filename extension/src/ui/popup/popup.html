@@ -14,6 +14,10 @@
       </div>
       <button type="button" id="open-options" class="icon" title="Настройки">Настройки</button>
     </header>
+    <div id="download-bar" class="download-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+      <div id="download-fill"></div>
+      <span id="download-label"></span>
+    </div>
     <p class="status" id="status" data-testid="status">Проверка доступа…</p>
     <section id="grant-row" class="grant" hidden>
       <button type="button" id="grant" data-testid="grant-access">Предоставить доступ к этому сайту</button>
@@ -21,6 +25,10 @@
     </section>
     <div class="actions">
       <button type="button" id="scan" data-testid="scan">Сканировать</button>
+      <div class="menu">
+        <button type="button" id="open-editor" data-testid="open-editor" aria-expanded="false" aria-haspopup="menu">Нарезать</button>
+        <div id="cut-panel" class="menu-panel" role="menu" hidden></div>
+      </div>
       <button type="button" id="reload" data-testid="reload-monitoring">Перезагрузить с мониторингом</button>
     </div>
     <section id="diagnostics" data-testid="diagnostics"></section>

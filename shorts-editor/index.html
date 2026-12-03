@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Нарезка шортс</title>
+  </head>
+  <body>
+    <div id="workspace" class="workspace">
+      <div id="editor-pane" class="editor-pane">
+        <header class="top">
+          <div>
+            <h1>Нарезка шортс</h1>
+            <p class="lede">Ролик не уходит с этого устройства.</p>
+          </div>
+          <div class="toolbar">
+            <div class="menu">
+              <button id="open-menu" type="button" aria-expanded="false" aria-haspopup="menu">Открыть</button>
+              <div id="open-panel" class="menu-panel" role="menu" hidden>
+                <button id="open-site" type="button" role="menuitem">С этого сайта</button>
+                <label class="menu-item" role="menuitem">
+                  Файл…
+                  <input id="file" type="file" accept="video/*" />
+                </label>
+              </div>
+            </div>
+            <select id="publish" aria-label="Формат для публикации" title="Рамка на плеере показывает, какая часть кадра попадёт в файл">
+              <option value="original">Как есть</option>
+              <option value="vertical">ТикТок, Reels, Shorts · 9:16</option>
+              <option value="feed">Инстаграм · 4:5</option>
+              <option value="square">Квадрат · 1:1</option>
+            </select>
+            <button id="guide" type="button" aria-pressed="true">Рамка</button>
+            <button id="zoom-out" type="button" disabled>−</button>
+            <button id="zoom-in" type="button" disabled>+</button>
+            <button id="fit" type="button" disabled>Вместить</button>
+            <button id="save-all" type="button" disabled>Скачать все</button>
+            <button id="keep-file" type="button" hidden>В Файлы</button>
+          </div>
+        </header>
+        <p id="status" class="status" role="status">Открываю редактор…</p>
+        <div id="export-progress" class="export-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+          <div id="export-fill"></div>
+        </div>
+        <section class="tools">
+          <label class="tool">
+            Громкость фрагмента
+            <input id="volume" type="range" min="0" max="100" value="100" disabled />
+            <span id="volume-readout">выберите фрагмент</span>
+          </label>
+        </section>
+        <div id="timeline" class="timeline">
+          <div id="tracks"></div>
+        </div>
+        <p class="hint">Пробел — смотреть. I и O — вход и выход. Enter — положить фрагмент в активный шорт. Дорожка оригинала под видео перематывает ролик, клик по дорожке шортса перематывает шортс. Протяжка фрагмента меняет его место. «На весь шортс» держит надпись на всех фрагментах. Без этой галочки у надписи можно задать время появления. Размер меньше 100% оставляет в кадре больше ролика.</p>
+      </div>
+      <div id="split" class="split" role="separator" aria-orientation="vertical" aria-label="Ширина панели редактора"></div>
+      <section class="stage">
+        <div id="player" class="player">
+          <div id="crop-view" class="crop-view full">
+            <video id="video" playsinline></video>
+            <div id="captions" class="captions" hidden></div>
+            <img id="sticker" class="sticker" alt="" hidden />
+          </div>
+          <div id="guide-frame" class="guide" hidden></div>
+          <p id="empty" class="empty" role="status">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="empty-text">Открываю редактор…</span>
+          </p>
+        </div>
+        <div id="original" class="original"></div>
+        <div class="transport">
+          <button id="play" type="button" disabled>Смотреть</button>
+          <span id="clock">0:00.0 / 0:00.0</span>
+          <button id="mark-in" type="button" disabled>Вход</button>
+          <button id="mark-out" type="button" disabled>Выход</button>
+          <button id="add-clip" type="button" disabled>В активный шорт</button>
+          <span id="selection-label" class="muted">Отметьте вход и выход по ходу просмотра.</span>
+        </div>
+        <section class="frame-tools">
+          <label class="tool">Центр по горизонтали
+            <input id="focus-x" type="range" min="0" max="100" value="50" disabled />
+          </label>
+          <label class="tool">Центр по вертикали
+            <input id="focus-y" type="range" min="0" max="100" value="50" disabled />
+          </label>
+          <label class="tool">Размер
+            <input id="zoom" type="range" min="35" max="250" value="100" disabled />
+            <span id="zoom-readout">100%</span>
+          </label>
+          <button id="center-frame" type="button" disabled>Центрировать по кадру</button>
+        </section>
+        <section class="text-tools">
+          <div class="tool">
+            <input id="caption-text" type="text" placeholder="Текст на весь шортс" disabled />
+            <label class="tool">
+              Высота
+              <input id="caption-y" type="range" min="0" max="100" value="82" disabled />
+            </label>
+            <label class="tool">
+              <input id="caption-span" type="checkbox" checked disabled />
+              На весь шортс
+            </label>
+            <button id="add-caption" type="button" disabled>Надпись</button>
+          </div>
+          <div class="tool">
+            <label class="button">Картинка PNG
+              <input id="sticker-file" type="file" accept="image/png" />
+            </label>
+            <button id="sticker-clear" type="button" hidden>Убрать картинку</button>
+            <label class="tool">По горизонтали
+              <input id="sticker-x" type="range" min="0" max="100" value="50" />
+            </label>
+            <label class="tool">По вертикали
+              <input id="sticker-y" type="range" min="0" max="100" value="20" />
+            </label>
+            <label class="tool">Размер картинки
+              <input id="sticker-scale" type="range" min="5" max="80" value="28" />
+            </label>
+          </div>
+          <div id="caption-list" class="caption-list"></div>
+        </section>
+      </section>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

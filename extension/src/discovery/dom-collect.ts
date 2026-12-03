@@ -59,8 +59,9 @@ function collectMedia(
   observations: RawObservation[],
   markEmpty: (empty: boolean) => void,
 ): void {
-  for (const element of root.querySelectorAll('video, audio')) {
-    if (!(element instanceof HTMLMediaElement)) continue;
+  const elements = [...root.querySelectorAll('video, audio')].filter((element): element is HTMLMediaElement => element instanceof HTMLMediaElement);
+  const primary = mainPlayer(elements);
+  for (const element of elements) {
     const urls = new Set<string>();
     const current = element.currentSrc || '';
     const attr = element.getAttribute('src') || '';
@@ -72,7 +73,8 @@ function collectMedia(
     }
     const subtitles = collectTracks(element, baseUrl);
     const poster = element.getAttribute('poster') || undefined;
-    const mediaTitle = element.getAttribute('title') || documentTitle || undefined;
+    const ownTitle = element.getAttribute('title') || '';
+    const mediaTitle = ownTitle || (element === primary ? documentTitle : '') || undefined;
     const drm = element.mediaKeys ? 'confirmed' : 'none';
     if (urls.size === 0) {
       markEmpty(true);
@@ -81,6 +83,7 @@ function collectMedia(
     for (const raw of urls) {
       const resolved = raw.startsWith('blob:') || raw.startsWith('data:') ? raw : resolveHttpUrl(raw, baseUrl);
       if (!resolved) continue;
+      if (resolved.startsWith('blob:') && element !== primary) continue;
       const sourceMime = mimeFromMatchingSource(element, raw);
       observations.push({
         url: resolved,
@@ -99,6 +102,27 @@ function collectMedia(
       });
     }
   }
+}
+
+function mainPlayer(elements: HTMLMediaElement[]): HTMLMediaElement | undefined {
+  let best: HTMLMediaElement | undefined;
+  let bestScore = -1;
+  for (const element of elements) {
+    const score = playerScore(element);
+    if (score > bestScore) {
+      best = element;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function playerScore(element: HTMLMediaElement): number {
+  const main = element.classList.contains('html5-main-video') ? 1_000_000_000 : 0;
+  const width = element instanceof HTMLVideoElement ? element.videoWidth : 0;
+  const height = element instanceof HTMLVideoElement ? element.videoHeight : 0;
+  const duration = Number.isFinite(element.duration) && element.duration > 0 ? 1 : 0;
+  return main + width * height + duration;
 }
 
 function mimeFromMatchingSource(element: HTMLMediaElement, raw: string): string | undefined {

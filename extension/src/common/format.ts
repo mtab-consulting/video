@@ -104,7 +104,7 @@ export function describeDownload(task: {
     };
   }
   if (task.state === 'validating') {
-    return { title: 'Проверяем источник', detail: 'Читаем начало файла и убеждаемся, что это видео, а не страница.', percent: null };
+    return { title: 'Проверяем источник', detail: 'Сверяем заголовки ответа. Целый файл на этом шаге не скачивается.', percent: null };
   }
   if (task.state === 'verifying') {
     return { title: 'Проверяем сохранённый файл', detail: 'Браузер завершил запись. Сверяем, что файл не пустой.', percent: 100 };

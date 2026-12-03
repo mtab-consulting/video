@@ -230,7 +230,7 @@ export type NetworkObservation = {
   filenameHint?: string;
 };
 
-export const MAX_CANDIDATES = 5000;
+export const MAX_CANDIDATES = 2000;
 export const JSON_SCAN_LIMIT = 2 * 1024 * 1024;
 export const API_BODY_LIMIT = 512 * 1024;
 export const OBSERVER_DEBOUNCE_MS = 350;

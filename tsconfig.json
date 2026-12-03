@@ -13,6 +13,6 @@
     "useDefineForClassFields": true,
     "types": ["node"]
   },
-  "include": ["extension/src", "fixtures", "tests", "scripts"],
+  "include": ["extension/src", "video-import", "fixtures", "tests", "scripts"],
   "exclude": ["fixtures/media", "dist", "node_modules"]
 }

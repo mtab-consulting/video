@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -90,6 +90,12 @@ function crc32(buffer: Buffer): number {
   return ~crc;
 }
 
+function copyEditor(outDir: string): void {
+  const editorDist = path.join(root, 'shorts-editor/dist');
+  if (!existsSync(path.join(editorDist, 'index.html'))) return;
+  cpSync(editorDist, path.join(outDir, 'editor'), { recursive: true });
+}
+
 function copyStatic(outDir: string, manifest: string): void {
   mkdirSync(path.join(outDir, 'icons'), { recursive: true });
   for (const size of [16, 32, 48, 128]) writeIcon(path.join(outDir, 'icons', `icon${size}.png`), size);
@@ -111,6 +117,7 @@ for (const [index, [entry, fileName]] of entries.entries()) {
   await bundle(chromeDir, entry, fileName, index === 0);
 }
 copyStatic(chromeDir, 'chrome.json');
+copyEditor(chromeDir);
 cpSync(chromeDir, firefoxDir, { recursive: true });
 copyStatic(firefoxDir, 'firefox.json');
 console.log('Сборки готовы: dist/chrome и dist/firefox');
