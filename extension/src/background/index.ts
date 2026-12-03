@@ -31,6 +31,7 @@ let eventPulse: ReturnType<typeof setInterval> | undefined;
 const cache = new Map<number, TabSession>();
 let chain: Promise<unknown> = Promise.resolve();
 let lastTargetTabId: number | null = null;
+let panelWindowId: number | null = null;
 const listenerFlags = { before: false, headers: false, completed: false, error: false, redirect: false };
 const networkQueue: NetworkObservation[] = [];
 let networkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -169,9 +170,22 @@ async function flushNetwork(): Promise<void> {
 }
 
 function pinPanel(): void {
-  const chromeApi = (globalThis as { chrome?: { sidePanel?: { setPanelBehavior: (options: { openPanelOnActionClick: boolean }) => Promise<void> } } }).chrome;
-  if (chromeApi?.sidePanel?.setPanelBehavior) {
-    void chromeApi.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined);
+  const chromeApi = (globalThis as { chrome?: { sidePanel?: {
+    setPanelBehavior: (options: { openPanelOnActionClick: boolean }) => Promise<void>;
+    setOptions: (options: { enabled?: boolean; tabId?: number; path?: string }) => Promise<void>;
+    open: (options: { tabId?: number; windowId?: number }) => Promise<void>;
+  } } }).chrome;
+  const sidePanel = chromeApi?.sidePanel;
+  if (sidePanel?.setOptions && sidePanel.open) {
+    void sidePanel.setOptions({ enabled: false }).catch(() => undefined);
+    void sidePanel.setPanelBehavior?.({ openPanelOnActionClick: false }).catch(() => undefined);
+    browser.action.onClicked.addListener((tab) => {
+      if (tab.id == null || tab.windowId == null) return;
+      panelWindowId = tab.windowId;
+      void sidePanel.setOptions({ tabId: tab.id, path: 'popup.html', enabled: true })
+        .then(() => sidePanel.open({ tabId: tab.id }))
+        .catch((error: unknown) => console.warn('Боковая панель не открылась', error));
+    });
     return;
   }
   try {
@@ -269,6 +283,10 @@ try {
       if (!isWebPageUrl(tab.url) || tab.id == null) return;
       lastTargetTabId = tab.id;
       void browser.storage.session.set({ lastTargetTabId: tab.id }).catch(() => undefined);
+      if (panelWindowId != null && info.windowId === panelWindowId) {
+        const sidePanel = (globalThis as { chrome?: { sidePanel?: { setOptions: (options: { enabled?: boolean; tabId?: number; path?: string }) => Promise<void> } } }).chrome?.sidePanel;
+        void sidePanel?.setOptions({ tabId: tab.id, path: 'popup.html', enabled: true }).catch(() => undefined);
+      }
     }).catch(() => undefined);
   });
 } catch (error) {
@@ -392,23 +410,14 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
       return { ok: true };
     }
     case 'RESOLVE_TAB':
-      return { ok: true, tabId: await resolveTabId() };
+      return {
+        ok: true,
+        tabId: await resolveTabId(typeof message.windowId === 'number' ? message.windowId : undefined),
+      };
     case 'GET_STATE': {
       const tabId = typeof message.tabId === 'number' ? message.tabId : await resolveTabId();
       if (tabId == null) return { ok: false, error: 'Откройте вкладку с сайтом.' };
       const session = await load(tabId);
-      const now = Date.now();
-      let stale = false;
-      for (const task of session.downloads) {
-        if (task.state === 'validating' && now - task.updatedAt > 12_000) {
-          task.state = 'failed';
-          task.error = 'Проверка источника не завершилась.';
-          task.action = 'Нажмите «Повторить». Целый файл на этом шаге не скачивается.';
-          task.updatedAt = now;
-          stale = true;
-        }
-      }
-      if (stale) await save(session);
       return { ok: true, tabId, session, tab: await tabSummary(tabId) };
     }
     case 'MONITOR_ORIGIN': {
@@ -594,22 +603,26 @@ async function downloadDirect(tabId: number, candidateId: string): Promise<Downl
   task.error = undefined;
   task.action = undefined;
   await rememberTask(tabId, task);
-  const probe = await probeMedia(candidate.url);
+  const probe = await probeMedia(candidate.url, fetch, Date.now(), candidate.pageUrl);
   await mutate(tabId, (current) => {
     const live = findCandidate(current, candidateId);
     const currentTask = current.downloads.find((item) => item.id === task.id);
-    if (live) {
+    if (live && probe.ok) {
       live.validation = probe.validation;
       if (probe.status) live.httpStatus = probe.status;
       if (probe.mime) live.mimeType = probe.mime;
       if (probe.contentLength) live.contentLength = probe.contentLength;
+    } else if (live && probe.code !== 'NETWORK_ERROR') {
+      live.validation = probe.validation;
+      if (probe.status) live.httpStatus = probe.status;
       live.diagnosticCodes ??= [];
       if (probe.code && !live.diagnosticCodes.includes(probe.code)) live.diagnosticCodes.push(probe.code);
       live.diagnosticHints ??= [];
       if (probe.message && !live.diagnosticHints.includes(probe.message)) live.diagnosticHints.push(probe.message);
     }
     if (!currentTask) return;
-    if (!probe.ok || !live?.url) {
+    const skipCheck = !probe.ok && probe.code === 'NETWORK_ERROR';
+    if ((!probe.ok && !skipCheck) || !live?.url) {
       currentTask.state = 'failed';
       currentTask.error = probe.message;
       currentTask.action = probe.action;
@@ -618,14 +631,18 @@ async function downloadDirect(tabId: number, candidateId: string): Promise<Downl
     }
     currentTask.state = 'downloading';
     currentTask.filename = filenameFor(live.title, live.url, probe.mime || live.mimeType);
-    currentTask.totalBytes = probe.contentLength;
-    currentTask.expectedBytes = probe.contentLength;
+    currentTask.totalBytes = probe.contentLength ?? live.contentLength;
+    currentTask.expectedBytes = probe.contentLength ?? live.contentLength;
+    if (skipCheck) currentTask.action = 'Проверка не ответила. Файл сохраняется через загрузки браузера.';
     currentTask.updatedAt = Date.now();
   });
   const refreshed = findCandidate(await load(tabId), candidateId);
   const stored = (await load(tabId)).downloads.find((item) => item.id === task.id);
   if (!stored || stored.state === 'failed' || !refreshed?.url) return stored ?? task;
   const expected = refreshed.contentLength ?? stored.expectedBytes;
+  if (probe.code === 'NETWORK_ERROR') {
+    return downloadWithBrowser(tabId, task.id, refreshed.url, stored.filename, expected);
+  }
   const saved = await saveCompleteFile({
     tabId,
     taskId: task.id,
@@ -1303,8 +1320,53 @@ async function rememberTask(tabId: number, task: DownloadTask): Promise<Download
   return task;
 }
 
-async function resolveTabId(): Promise<number | null> {
-  const [active] = await browser.tabs.query({ active: true, currentWindow: true });
+async function downloadWithBrowser(tabId: number, taskId: string, url: string, filename?: string, expected?: number): Promise<DownloadTask> {
+  const session = await load(tabId);
+  const task = session.downloads.find((item) => item.id === taskId);
+  try {
+    await updateDownload(tabId, taskId, (currentTask) => {
+      currentTask.state = 'downloading';
+      currentTask.error = undefined;
+      currentTask.action = 'Сохраняем через загрузки браузера.';
+      if (expected) currentTask.expectedBytes = expected;
+      currentTask.updatedAt = Date.now();
+    });
+    const downloadId = await browser.downloads.download({
+      url,
+      filename,
+      conflictAction: 'uniquify',
+      saveAs: false,
+    });
+    await updateDownload(tabId, taskId, (currentTask) => {
+      currentTask.browserDownloadId = downloadId;
+      currentTask.state = 'downloading';
+      currentTask.updatedAt = Date.now();
+    });
+    scheduleProgressPoll();
+  } catch (fallbackError) {
+    const message = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+    await updateDownload(tabId, taskId, (currentTask) => {
+      currentTask.state = 'failed';
+      currentTask.error = `Браузер не начал скачивание: ${message}`;
+      currentTask.action = 'Разрешите доступ к домену файла и нажмите «Повторить». Вкладку можно закрыть: загрузка от неё не зависит.';
+      currentTask.updatedAt = Date.now();
+    });
+  }
+  return (await load(tabId)).downloads.find((item) => item.id === taskId) ?? task ?? {
+    id: taskId,
+    candidateId: '',
+    state: 'failed',
+    updatedAt: Date.now(),
+  };
+}
+
+async function resolveTabId(windowId?: number): Promise<number | null> {
+  if (windowId != null) {
+    const [active] = await browser.tabs.query({ active: true, windowId });
+    if (active?.id != null && isWebPageUrl(active.url)) return active.id;
+    return null;
+  }
+  const [active] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
   if (active?.id != null && isWebPageUrl(active.url)) return active.id;
   if (lastTargetTabId != null && (await tabExists(lastTargetTabId))) return lastTargetTabId;
   try {

@@ -106,9 +106,16 @@ async function refresh(): Promise<void> {
 }
 
 async function draw(): Promise<void> {
-  if (tabId == null) {
-    const resolved = await send<{ tabId?: number | null }>({ type: 'RESOLVE_TAB' });
-    tabId = resolved?.tabId ?? null;
+  const win = await browser.windows.getCurrent();
+  const resolved = await send<{ tabId?: number | null }>({ type: 'RESOLVE_TAB', windowId: win.id });
+  const nextTab = resolved?.tabId ?? null;
+  if (nextTab !== tabId) {
+    tabId = nextTab;
+    latestSession = undefined;
+    origin = '';
+    diagnosticsNode.replaceChildren();
+    listNode.replaceChildren();
+    archivedNode.replaceChildren();
   }
   if (tabId == null) {
     statusNode.textContent = 'Откройте вкладку с сайтом и нажмите кнопку расширения.';

@@ -18,7 +18,7 @@ const PROBE_HEAD_MS = 8_000;
 const PROBE_BODY_MS = 2_000;
 const SMALL_BODY = 64 * 1024;
 
-export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<ProbeResult> {
+export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, now = Date.now(), referrer = ''): Promise<ProbeResult> {
   if (url.startsWith('blob:') || url.startsWith('data:')) {
     return {
       ok: false,
@@ -49,6 +49,7 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
       redirect: 'follow',
       cache: 'no-store',
       signal: controller.signal,
+      referrer: referrer || undefined,
     });
   } catch (error) {
     clearTimeout(headTimer);
