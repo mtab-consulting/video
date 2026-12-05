@@ -9,6 +9,8 @@ export default defineConfig({
   retries: 0,
   reporter: [['list']],
   outputDir: 'test-results/playwright',
+  // E2E читают fixtures/media: готовим их до запуска браузера.
+  globalSetup: './tests/playwright.media-setup.ts',
   use: {
     headless: false,
     screenshot: 'only-on-failure',
