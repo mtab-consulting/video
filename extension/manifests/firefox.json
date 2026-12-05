@@ -2,8 +2,15 @@
   "manifest_version": 3,
   "name": "Universal Video Detector",
   "version": "0.1.0",
-  "description": "Локально находит источники видео на странице и сохраняет прямые файлы. Без аккаунта, лимитов и внешних серверов.",
-  "permissions": ["activeTab", "scripting", "webRequest", "storage", "downloads", "tabs"],
+  "description": "Локально находит источники видео на странице и сохраняет прямые файлы и запись потоков. Без аккаунта, лимитов и внешних серверов.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "webRequest",
+    "storage",
+    "downloads",
+    "tabs"
+  ],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "browser_specific_settings": {
     "gecko": {

@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>HLS эфир с ротацией окна</title>
+</head>
+<body>
+  <p>Живой HLS: окно из трёх сегментов сдвигается, плейлист меняет EXT-X-MEDIA-SEQUENCE, на четвёртом чтении появляется EXT-X-DISCONTINUITY.</p>
+  <script>
+    fetch('/media/live-rotate.m3u8').then((response) => response.text()).catch(() => undefined);
+  </script>
+</body>
+</html>

@@ -10,6 +10,8 @@ export type HlsSegment = {
   byteRange?: HlsByteRange;
   mapUrl?: string;
   mapByteRange?: HlsByteRange;
+  /** Сегмент идёт после EXT-X-DISCONTINUITY: метки времени могут скакнуть. */
+  discontinuity?: boolean;
 };
 
 export type PlaylistParse = {
@@ -24,6 +26,10 @@ export type PlaylistParse = {
   segmentCount: number;
   durationSec?: number;
   targetDurationSec?: number;
+  /** EXT-X-MEDIA-SEQUENCE первой записи: по нему видно сдвиг окна живой записи. */
+  mediaSequence?: number;
+  /** Счётчик EXT-X-DISCONTINUITY-SEQUENCE: смена означает разрыв непрерывности. */
+  discontinuitySequence?: number;
   segments: HlsSegment[];
 };
 
@@ -58,10 +64,15 @@ export function parseHlsPlaylist(text: string, baseUrl: string): PlaylistParse {
   let expectingSegment = false;
   let pendingDuration = 0;
   let pendingByteRange: HlsByteRange | undefined;
+  let pendingDiscontinuity = false;
+  let discontinuitySeen = 0;
+  let discontinuitySequence = 0;
   let byteCursor = 0;
   let nextSequence = 0;
+  let sequenceStart = 0;
   let targetDurationSec: number | undefined;
   let currentMap: { url: string; byteRange?: HlsByteRange } | undefined;
+  let mediaSequenceStated = false;
 
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -98,7 +109,21 @@ export function parseHlsPlaylist(text: string, baseUrl: string): PlaylistParse {
     }
     if (trimmed.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
       const value = Number(trimmed.slice(trimmed.indexOf(':') + 1));
-      if (Number.isFinite(value) && value >= 0) nextSequence = value;
+      if (Number.isFinite(value) && value >= 0) {
+        nextSequence = value;
+        sequenceStart = value;
+        mediaSequenceStated = true;
+      }
+      continue;
+    }
+    if (trimmed.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+      const value = Number(trimmed.slice(trimmed.indexOf(':') + 1));
+      if (Number.isFinite(value) && value >= 0) discontinuitySequence = value;
+      continue;
+    }
+    if (trimmed.startsWith('#EXT-X-DISCONTINUITY')) {
+      pendingDiscontinuity = true;
+      discontinuitySeen += 1;
       continue;
     }
     if (trimmed.startsWith('#EXT-X-BYTERANGE:')) {
@@ -146,8 +171,10 @@ export function parseHlsPlaylist(text: string, baseUrl: string): PlaylistParse {
           byteRange: range,
           mapUrl: currentMap?.url,
           mapByteRange: currentMap?.byteRange,
+          discontinuity: pendingDiscontinuity || undefined,
         });
       }
+      pendingDiscontinuity = false;
       expectingSegment = false;
       pendingByteRange = undefined;
       pendingDuration = 0;
@@ -168,6 +195,8 @@ export function parseHlsPlaylist(text: string, baseUrl: string): PlaylistParse {
     segmentCount: segments.length,
     durationSec: durationSec > 0 ? durationSec : undefined,
     targetDurationSec,
+    mediaSequence: mediaSequenceStated ? sequenceStart : segments[0]?.sequence,
+    discontinuitySequence: discontinuitySeen > 0 || discontinuitySequence > 0 ? discontinuitySequence + discontinuitySeen : undefined,
     segments,
   };
 }

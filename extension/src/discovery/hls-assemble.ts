@@ -2,6 +2,7 @@ import { formatBytes } from '../common/format';
 import { JSON_SCAN_LIMIT } from '../common/types';
 import { MAX_IN_MEMORY_BYTES, WholeFileError } from '../background/whole-file';
 import { parseHlsPlaylist, type HlsByteRange, type HlsSegment, type PlaylistParse } from './hls-playlist';
+import { LiveWindowTracker, liveNotice, pollIntervalMs } from './hls-live';
 
 export const STREAM_MAX_BYTES = 8 * 1024 * 1024 * 1024;
 
@@ -27,12 +28,32 @@ export type AssembleResult = {
   durationSec?: number;
   variantUrl?: string;
   notice?: string;
+  /** Почему запись остановилась сама: предел длительности или размера. */
+  limit?: 'time' | 'size';
+  /** Сколько сегментов встретилось повторно и не попало в файл второй раз. */
+  duplicatesSkipped?: number;
+};
+
+export type RecordTick = {
+  bytes: number;
+  segments: number;
+  /** Сумма EXTINF записанных сегментов, секунды. */
+  durationSec: number;
+  gaps: number;
+  discontinuities: number;
 };
 
 export type RecordControl = {
   signal: AbortSignal;
   intervalMs?: number;
   wait?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Пауза: окно не забираем, но и не рвём запись. */
+  paused?: () => boolean;
+  /** Предел активного времени записи в секундах (без пауз). */
+  maxSeconds?: number;
+  /** Предел размера файла в байтах. */
+  maxBytes?: number;
+  onTick?: (tick: RecordTick) => void;
 };
 
 export async function assembleHls(
@@ -106,12 +127,40 @@ async function recordWindow(
   record: RecordControl,
   onProgress: ((progress: AssembleProgress) => void) | undefined,
 ): Promise<AssembleResult> {
-  const seen = new Set<string>();
-  const sequence = { next: undefined as number | undefined, gap: false };
+  const tracker = new LiveWindowTracker();
   let playlist = first;
-  let done = 0;
+  let duplicates = 0;
   let emptyPasses = 0;
   let fragmented = false;
+  let limit: 'time' | 'size' | undefined;
+  const clockStart = Date.now();
+  let pausedTotal = 0;
+  let pauseStarted: number | undefined = record.paused?.() ? clockStart : undefined;
+  const syncPause = (): void => {
+    const now = Date.now();
+    const pausedNow = record.paused?.() === true;
+    if (pausedNow && pauseStarted == null) pauseStarted = now;
+    if (!pausedNow && pauseStarted != null) {
+      pausedTotal += now - pauseStarted;
+      pauseStarted = undefined;
+    }
+  };
+  /** Активное время записи: пауза в него не входит, поэтому предел честный. */
+  const activeSeconds = (): number => {
+    const now = Date.now();
+    const paused = pausedTotal + (pauseStarted != null ? now - pauseStarted : 0);
+    return Math.max(0, now - clockStart - paused) / 1000;
+  };
+  const tick = (): void => {
+    const snapshot = tracker.snapshot();
+    record.onTick?.({
+      bytes: writer.size,
+      segments: snapshot.seen,
+      durationSec: snapshot.durationSec,
+      gaps: snapshot.gaps,
+      discontinuities: snapshot.discontinuities,
+    });
+  };
   while (!record.signal.aborted) {
     rejectProtected(playlist);
     if (playlist.kind !== 'media') {
@@ -122,44 +171,57 @@ async function recordWindow(
       );
     }
     fragmented = fragmented || playlist.fragmented;
-    const fresh = playlist.segments
-      .filter((segment) => !seen.has(segmentKey(segment)))
-      .sort((left, right) => left.sequence - right.sequence);
-    if (fresh.length === 0) {
+    const paused = record.paused?.() === true;
+    const pending = tracker.pending(playlist.segments);
+    if (pending.length === 0 && playlist.segments.length > 0) duplicates += playlist.segments.length;
+    if (paused) {
+      // На паузе окно не забираем: то, что уже ушло из окна, в файл не попадёт.
+      const shift = tracker.noteShift(playlist.mediaSequence, playlist.segments[0]?.sequence);
+      if (shift) tick();
+    } else if (pending.length === 0) {
       emptyPasses += 1;
-      if (done === 0 && emptyPasses >= 8) {
+      if (tracker.size === 0 && emptyPasses >= 8) {
         throw new WholeFileError(
           'В окне эфира нет сегментов.',
           'Запустите воспроизведение и повторите запись, когда плеер начнёт запрашивать поток.',
           'incomplete',
         );
       }
+      tracker.noteShift(playlist.mediaSequence, playlist.segments[0]?.sequence);
     } else {
       emptyPasses = 0;
-      for (const segment of fresh) noteSequence(segment, sequence);
-      await writeOrdered(fresh, fetchImpl, referrer, writer, mapState, () => {
-        done += 1;
-        onProgress?.({ receivedBytes: writer.size, doneSegments: done, totalSegments: 0 });
-      });
-      for (const segment of fresh) seen.add(segmentKey(segment));
+      await writeOrdered(pending, fetchImpl, referrer, writer, mapState, () => undefined);
+      tracker.mark(pending, playlist.discontinuitySequence);
+      onProgress?.({ receivedBytes: writer.size, doneSegments: tracker.size, totalSegments: 0 });
+      tick();
     }
-    if (playlist.ended) break;
-    const interval = record.intervalMs ?? Math.max(1000, Math.round((playlist.targetDurationSec ?? 2) * 500));
+    if (record.maxSeconds != null && activeSeconds() >= record.maxSeconds) {
+      limit = 'time';
+      break;
+    }
+    if (record.maxBytes != null && writer.size >= record.maxBytes) {
+      limit = 'size';
+      break;
+    }
+    if (playlist.ended && pending.length === 0) break;
+    const interval = record.intervalMs ?? pollIntervalMs(playlist.targetDurationSec);
     await waitFor(interval, record.signal, record.wait);
+    syncPause();
     if (record.signal.aborted) break;
     playlist = await loadPlaylist(mediaUrl, fetchImpl, referrer);
   }
-  if (done === 0) {
+  if (tracker.size === 0) {
     throw new WholeFileError(
       record.signal.aborted ? 'Запись остановлена до первого сегмента.' : 'В окне эфира нет сегментов.',
       'Нажмите «Записать» и подождите, пока в окне появится хотя бы один сегмент.',
       'incomplete',
     );
   }
-  const notice = sequence.gap
-    ? 'Сохранено с момента записи, не с начала эфира. В записи есть пропуск: окно успело сдвинуться, и часть сегментов уже исчезла.'
-    : 'Сохранено с момента записи, не с начала эфира.';
-  return finishResult({ ...playlist, fragmented }, writer, done, variantUrl, notice);
+  const snapshot = tracker.snapshot();
+  const result = finishResult({ ...playlist, fragmented }, writer, snapshot.seen, variantUrl, liveNotice(snapshot));
+  result.duplicatesSkipped = duplicates;
+  result.limit = limit;
+  return result;
 }
 
 async function writeOrdered(
@@ -281,16 +343,6 @@ function createWriter(sink: ByteSink | undefined, maxBytes: number): Writer {
     bytes: () => (sink ? new Uint8Array() : concat(pieces)),
   };
   return writer;
-}
-
-function noteSequence(segment: HlsSegment, state: { next?: number; gap: boolean }): void {
-  if (state.next != null && segment.sequence > state.next) state.gap = true;
-  const follow = segment.sequence + 1;
-  if (state.next == null || follow > state.next) state.next = follow;
-}
-
-function segmentKey(segment: HlsSegment): string {
-  return `${segment.sequence}\u001f${segment.url}\u001f${segment.byteRange?.start ?? ''}\u001f${segment.byteRange?.length ?? ''}`;
 }
 
 async function waitFor(

@@ -6,6 +6,14 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 let liveSequence = 20;
 const liveFetches = new Map<number, number>();
+/**
+ * Живой HLS с ротацией окна: каждый запрос плейлиста сдвигает окно на один
+ * сегмент, а на третьем запросе добавляет EXT-X-DISCONTINUITY. Это ровно тот
+ * случай, который должна выдержать запись: `EXT-X-MEDIA-SEQUENCE` меняется,
+ * сегменты повторяются, непрерывность рвётся.
+ */
+let rotatingReads = 0;
+const rotatingFetches = new Map<number, number>();
 const types: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.mp4': 'video/mp4',
@@ -107,11 +115,41 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
   if (url.pathname === '/media/live-reset') {
     liveSequence = 20;
     liveFetches.clear();
+    rotatingReads = 0;
+    rotatingFetches.clear();
     respondText(req, res, 200, 'ok', 'text/plain; charset=utf-8');
     return;
   }
   if (url.pathname === '/media/live-stats') {
     respondText(req, res, 200, JSON.stringify(Object.fromEntries(liveFetches)), 'application/json; charset=utf-8');
+    return;
+  }
+  if (url.pathname === '/media/live-rotate-stats') {
+    respondText(req, res, 200, JSON.stringify({
+      reads: rotatingReads,
+      segments: Object.fromEntries(rotatingFetches),
+    }), 'application/json; charset=utf-8');
+    return;
+  }
+  if (url.pathname === '/media/live-rotate.m3u8') {
+    // Окно из трёх сегментов сдвигается на один за чтение: старые сегменты
+    // уходят, новые приходят. На четвёртом чтении — смена непрерывности.
+    const start = 100 + Math.min(rotatingReads, 12);
+    rotatingReads += 1;
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1', `#EXT-X-MEDIA-SEQUENCE:${start}`];
+    if (rotatingReads >= 4) lines.push(`#EXT-X-DISCONTINUITY-SEQUENCE:1`);
+    for (let index = 0; index < 3; index += 1) {
+      if (index === 1 && rotatingReads >= 4) lines.push('#EXT-X-DISCONTINUITY');
+      lines.push('#EXTINF:1.0,', `/media/live-rotate/seg-${start + index}.ts`);
+    }
+    respondText(req, res, 200, lines.join('\n'), 'application/vnd.apple.mpegurl');
+    return;
+  }
+  const rotatingSegment = /^\/media\/live-rotate\/seg-(\d+)\.ts$/.exec(url.pathname);
+  if (rotatingSegment) {
+    const sequence = Number(rotatingSegment[1]);
+    rotatingFetches.set(sequence, (rotatingFetches.get(sequence) ?? 0) + 1);
+    serveFile(req, res, path.join(root, 'media/hls-vod-seg-0.ts'), 'video/mp2t');
     return;
   }
   if (url.pathname === '/media/live.m3u8') {
