@@ -16,6 +16,7 @@ const ORDER: DiagnosticCode[] = [
   'HOOK_ATTACHED_TOO_LATE',
   'WAITING_FOR_PLAYBACK',
   'NO_MEDIA_DOM',
+  'SITE_IMPORT_AVAILABLE',
 ];
 
 export function playerKeepsBytes(pageUrl: string): boolean {
@@ -201,6 +202,16 @@ export function buildDiagnostics(session: TabSession): DiagnosticItem[] {
       title: 'В DOM нет медиаисточника',
       detail: 'Не найдены video, audio, source, ссылка на файл, Open Graph или JSON-LD VideoObject.',
       action: 'Если ролик появляется после старта плеера, запустите его. Если он во фрейме другого сайта, разрешите доступ к этому домену.',
+    });
+  }
+
+  const siteImport = visible.find((candidate) => candidate.sourceType === 'page');
+  if (siteImport) {
+    items.push({
+      code: 'SITE_IMPORT_AVAILABLE',
+      title: 'Ролик с площадки: нужен локальный helper',
+      detail: `${siteImport.importSite === 'vk' ? 'VK Видео' : 'YouTube'} не отдаёт готовый файл: плеер собирает его из фрагментов. Расширение само такой ролик не скачает.`,
+      action: 'Нажмите «Проверить helper и качества» на карточке. Если helper не отвечает, запустите node dist/helper/uvd-companion.mjs.',
     });
   }
 

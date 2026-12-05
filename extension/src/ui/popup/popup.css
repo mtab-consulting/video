@@ -263,3 +263,56 @@ pre {
   color: #123;
   text-align: left;
 }
+
+.site-card {
+  border: 1px solid #cfd9dd;
+  background: #fbfdfd;
+}
+
+.site-card h3 {
+  font-size: 14px;
+  line-height: 1.35;
+  margin-bottom: 4px;
+}
+
+.site-quality {
+  margin: 10px 0;
+}
+
+.site-quality select {
+  margin-top: 0;
+}
+
+.site-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.site-error {
+  border: 1px solid #e7aaa9;
+  background: #fdeeee;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.site-error pre {
+  max-height: 140px;
+  overflow: auto;
+  font-size: 11.5px;
+  background: #fff;
+  border-radius: 6px;
+  padding: 6px 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hint {
+  color: #555f66;
+  font-size: 12.5px;
+  line-height: 1.45;
+}

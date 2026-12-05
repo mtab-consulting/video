@@ -38,6 +38,11 @@ export function buildDiagnosticReport(session: TabSession): Record<string, unkno
       height: candidate.height,
       durationSec: candidate.durationSec,
       variantCount: candidate.variants?.length ?? 0,
+      importSite: candidate.importSite,
+      importUrl: candidate.importUrl ? maskUrl(candidate.importUrl) : undefined,
+      importChecked: candidate.importChecked,
+      importErrorCode: candidate.importError?.code,
+      importFormatCount: candidate.importFormats?.length,
     })),
   };
 }

@@ -106,6 +106,13 @@ export function describeDownload(task: {
   if (task.state === 'validating') {
     return { title: 'Проверяем источник', detail: 'Сверяем заголовки ответа. Целый файл на этом шаге не скачивается.', percent: null };
   }
+  if (task.state === 'remuxing') {
+    return {
+      title: 'Склеиваем дорожки',
+      detail: 'Файл скачан, helper собирает видео и звук в один контейнер. Это последний шаг.',
+      percent: received && total && percent != null ? percent : 100,
+    };
+  }
   if (task.state === 'verifying') {
     return { title: 'Проверяем сохранённый файл', detail: 'Браузер завершил запись. Сверяем, что файл не пустой.', percent: 100 };
   }

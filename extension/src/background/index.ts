@@ -18,6 +18,14 @@ import {
   visibleCandidates,
 } from '../discovery/candidate-manager';
 import { classifyUrl } from '../discovery/url-classifier';
+import { applySiteImport, removeSiteImports } from '../discovery/site-import-detect';
+import { SiteImportService } from './site-import';
+import {
+  readSiteImportSettings,
+  writeSiteImportSettings,
+  hasCompanionPermission,
+  dropCompanionPermission,
+} from '../common/settings';
 import { fullFileSize, sniffMedia } from '../discovery/media-sniff';
 import { assembleHls } from '../discovery/hls-assemble';
 import { probeMedia } from '../discovery/probe';
@@ -27,6 +35,15 @@ import { isShortFile, readWholeFile, WholeFileError } from './whole-file';
 const localStops = new Map<string, AbortController>();
 let eventHolders = 0;
 let eventPulse: ReturnType<typeof setInterval> | undefined;
+
+const siteImport = new SiteImportService({
+  readSettings: readSiteImportSettings,
+  mutate: (tabId, fn) => mutate(tabId, fn),
+  load: (tabId) => load(tabId),
+  findCandidate: (session, id) => findCandidate(session, id),
+  newTaskId,
+  scheduleProgressPoll: () => scheduleProgressPoll(),
+});
 
 const cache = new Map<number, TabSession>();
 let chain: Promise<unknown> = Promise.resolve();
@@ -417,8 +434,25 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
     case 'GET_STATE': {
       const tabId = typeof message.tabId === 'number' ? message.tabId : await resolveTabId();
       if (tabId == null) return { ok: false, error: 'Откройте вкладку с сайтом.' };
+      const settings = await readSiteImportSettings();
       const session = await load(tabId);
-      return { ok: true, tabId, session, tab: await tabSummary(tabId) };
+      const pageUrl = typeof message.pageUrl === 'string' ? message.pageUrl : (session.pageUrl || '');
+      const hasPageCandidate = session.candidates.some((candidate) => candidate.sourceType === 'page');
+      const currentPageCandidate = Boolean(
+        pageUrl && session.candidates.some((candidate) => candidate.sourceType === 'page' && candidate.importUrl === pageUrl),
+      );
+      if (settings.enabled && pageUrl && !currentPageCandidate) {
+        await mutate(tabId, (current) => {
+          applySiteImport(current, pageUrl, current.documentTitle);
+        });
+      } else if (!settings.enabled && hasPageCandidate) {
+        await mutate(tabId, (current) => removeSiteImports(current));
+      }
+      const companionBusy = session.downloads.some(
+        (task) => task.companionJobId && (task.state === 'downloading' || task.state === 'assembling' || task.state === 'verifying'),
+      );
+      if (settings.enabled && companionBusy) await siteImport.sync(tabId);
+      return { ok: true, tabId, session: await load(tabId), tab: await tabSummary(tabId), siteImportEnabled: settings.enabled };
     }
     case 'MONITOR_ORIGIN': {
       const origin = typeof message.origin === 'string' ? message.origin : '';
@@ -534,10 +568,70 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
       if (tabId == null) return { ok: false, error: 'Нет вкладки.' };
       return { ok: true, report: buildDiagnosticReport(await load(tabId)) };
     }
+    case 'SITE_IMPORT_HEALTH': {
+      const outcome = await siteImport.health();
+      if (!outcome.ok) return { ok: false, error: outcome.error };
+      return { ok: true, health: outcome.value };
+    }
+    case 'SITE_IMPORT_PROBE': {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : null;
+      const candidateId = typeof message.candidateId === 'string' ? message.candidateId : '';
+      if (tabId == null || !candidateId) return { ok: false, error: { code: 'unsupported-site', detail: 'Нет карточки для проверки.' } };
+      const outcome = await siteImport.probe(tabId, candidateId);
+      if (!outcome.ok) return { ok: false, error: outcome.error };
+      const { ok: _ok, ...rest } = outcome;
+      return { ok: true, ...rest };
+    }
+    case 'SITE_IMPORT_START': {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : null;
+      const candidateId = typeof message.candidateId === 'string' ? message.candidateId : '';
+      const choice = typeof message.choice === 'string' ? message.choice : '';
+      if (tabId == null || !candidateId || !choice) return { ok: false, error: { code: 'unknown', detail: 'Не выбрано качество.' } };
+      const outcome = await siteImport.start(tabId, candidateId, choice);
+      if (!outcome.ok) return { ok: false, error: outcome.error, session: await load(tabId) };
+      await siteImport.sync(tabId);
+      return { ok: true, task: outcome.task, session: await load(tabId) };
+    }
+    case 'SITE_IMPORT_SYNC': {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : null;
+      if (tabId == null) return { ok: false };
+      await siteImport.sync(tabId);
+      return { ok: true, session: await load(tabId) };
+    }
+    case 'SITE_IMPORT_CANCEL': {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : null;
+      const taskId = typeof message.taskId === 'string' ? message.taskId : '';
+      if (tabId == null || !taskId) return { ok: false, error: { code: 'unknown', detail: 'Нет задачи для отмены.' } };
+      await siteImport.cancel(tabId, taskId);
+      return { ok: true, session: await load(tabId) };
+    }
     case 'GET_SETTINGS': {
       const local = await browser.storage.local.get('loggingEnabled');
       const perms = await browser.permissions.getAll();
-      return { ok: true, loggingEnabled: local.loggingEnabled === true, origins: perms.origins ?? [] };
+      const importSettings = await readSiteImportSettings();
+      return {
+        ok: true,
+        loggingEnabled: local.loggingEnabled === true,
+        origins: perms.origins ?? [],
+        siteImport: importSettings,
+        companionAllowed: await hasCompanionPermission(),
+      };
+    }
+    case 'SET_SITE_IMPORT': {
+      const patch: { enabled?: boolean; companionUrl?: string; companionToken?: string } = {};
+      if (typeof message.enabled === 'boolean') patch.enabled = message.enabled;
+      if (typeof message.companionUrl === 'string') patch.companionUrl = message.companionUrl;
+      if (typeof message.companionToken === 'string') patch.companionToken = message.companionToken;
+      const next = await writeSiteImportSettings(patch);
+      if (!next.enabled) {
+        await dropCompanionPermission();
+        for (const [tabId, session] of cache) {
+          if (session.candidates.some((candidate) => candidate.sourceType === 'page')) {
+            await mutate(tabId, (current) => removeSiteImports(current));
+          }
+        }
+      }
+      return { ok: true, siteImport: next };
     }
     case 'SET_LOGGING':
       await browser.storage.local.set({ loggingEnabled: message.enabled === true });
@@ -1363,8 +1457,10 @@ async function downloadWithBrowser(tabId: number, taskId: string, url: string, f
 async function resolveTabId(windowId?: number): Promise<number | null> {
   if (windowId != null) {
     const [active] = await browser.tabs.query({ active: true, windowId });
+    // Окно расширения: попап или страница настроек сама стала активной вкладкой.
+    // Тогда нужен последний веб-сайт этого окна, а не пустой ответ.
     if (active?.id != null && isWebPageUrl(active.url)) return active.id;
-    return null;
+    return lastWebTabIn(windowId);
   }
   const [active] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
   if (active?.id != null && isWebPageUrl(active.url)) return active.id;
@@ -1378,6 +1474,16 @@ async function resolveTabId(windowId?: number): Promise<number | null> {
   }
   const tabs = await browser.tabs.query({});
   const web = tabs.filter((tab) => tab.id != null && isWebPageUrl(tab.url));
+  web.sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
+  return web[0]?.id ?? null;
+}
+
+/** Последняя по времени открытая веб-вкладка окна. */
+async function lastWebTabIn(windowId: number): Promise<number | null> {
+  const tabs = await browser.tabs.query({ windowId });
+  const web = tabs.filter((tab) => tab.id != null && isWebPageUrl(tab.url));
+  if (web.length === 0) return null;
+  if (lastTargetTabId != null && web.some((tab) => tab.id === lastTargetTabId)) return lastTargetTabId;
   web.sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
   return web[0]?.id ?? null;
 }

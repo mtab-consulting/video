@@ -24,6 +24,7 @@ const SOURCE_RANK: Record<SourceType, number> = {
   direct: 5,
   hls: 5,
   dash: 5,
+  page: 4,
   'media-source': 4,
   'blob-file': 4,
   webrtc: 3,

@@ -1,17 +1,24 @@
 import type { ImportRequest, ImportResult, VideoImportAdapter } from './types';
+import { detectSiteImport } from '../extension/src/common/site-import';
+import { CompanionClient } from '../extension/src/common/companion-client';
 
 /**
- * Код yt-dlp распространяется под Unlicense: коммерческое использование
- * самого исходника лицензия допускает. Запуск извлечения с YouTube этим
- * файлом не выполняется.
+ * Импорт с YouTube и VK через локальный helper.
  *
- * FFmpeg для будущей склейки дорожек допустим только в сборке LGPL,
- * без GPL-библиотек вроде libx264. Готовую GPL-сборку сюда не подключать.
+ * Здесь нет запуска процесса: расширение и этот модуль вызывают HTTP на
+ * 127.0.0.1, а yt-dlp запускает отдельный процесс `uvd-companion` (helper/).
+ * Так требование «браузер не порождает процессы» выполняется буквально, а не
+ * обходится.
+ *
+ * Юридические блокеры ниже — не декорация. Пока хотя бы один не снят,
+ * `ytdlpAdapter.enabled` остаётся false и адаптер отказывает. Включение —
+ * только явным переключателем в настройках (см. `docs/site-import-legal.md`).
  */
 export const ytdlpLicense = {
   project: 'yt-dlp',
   license: 'Unlicense',
   ffmpeg: 'LGPL-only',
+  helper: 'MIT (код этого репозитория)',
 } as const;
 
 export const ytdlpEnableBlockers = [
@@ -22,33 +29,76 @@ export const ytdlpEnableBlockers = [
   'Чужие cookie, сессия, PO token, лицензия Widevine, EME и адрес EXT-X-KEY в этот адаптер не входят даже после проверки.',
 ] as const;
 
-function isYoutubeUrl(source: string): boolean {
-  try {
-    const url = new URL(source);
-    const host = url.hostname;
-    return host === 'youtu.be' || /(^|\.)youtube\.com$/.test(host) || /(^|\.)youtube-nocookie\.com$/.test(host);
-  } catch {
-    return false;
-  }
+/** Состояние, которое видит остальная система. `canHandle` не врёт: без opt-in — отказ. */
+export type YtdlpAdapterState = {
+  enabled: boolean;
+  companionUrl: string;
+  companionToken?: string;
+  fetchImpl?: typeof fetch;
+};
+
+let state: YtdlpAdapterState = { enabled: false, companionUrl: 'http://127.0.0.1:8791' };
+const listeners = new Set<(next: YtdlpAdapterState) => void>();
+
+export function configureYtdlpAdapter(next: Partial<YtdlpAdapterState>): YtdlpAdapterState {
+  state = { ...state, ...next };
+  for (const listener of listeners) listener(state);
+  return state;
+}
+
+export function ytdlpAdapterState(): YtdlpAdapterState {
+  return state;
+}
+
+export function onYtdlpAdapterChange(listener: (next: YtdlpAdapterState) => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function client(): CompanionClient {
+  return new CompanionClient({
+    baseUrl: state.companionUrl,
+    token: state.companionToken,
+    fetchImpl: state.fetchImpl,
+  });
 }
 
 export const ytdlpAdapter: VideoImportAdapter = {
   id: 'yt-dlp',
-  label: 'yt-dlp (эксперимент, выключен)',
-  shipped: false,
-  canHandle: isYoutubeUrl,
-  importMedia(request: ImportRequest): Promise<ImportResult> {
-    if (!this.canHandle(request.source)) {
-      return Promise.resolve({
-        status: 'rejected',
-        adapterId: this.id,
-        reason: 'Экспериментальный адаптер принимает только адрес YouTube и сейчас не запускается.',
-      });
+  label: 'YouTube и VK через локальный helper',
+  /** В публичной сборке адаптер есть, но выключен до явного согласия. */
+  shipped: true,
+  canHandle(source: string): boolean {
+    if (!state.enabled) return false;
+    return detectSiteImport(source) != null;
+  },
+  async importMedia(request: ImportRequest): Promise<ImportResult> {
+    const detected = detectSiteImport(request.source);
+    if (!detected) {
+      return { status: 'rejected', adapterId: this.id, reason: 'Адаптер принимает только ссылки YouTube и VK.' };
     }
-    return Promise.resolve({
-      status: 'needs-legal-review',
+    if (!state.enabled) {
+      return { status: 'needs-opt-in', adapterId: this.id, blockers: ytdlpEnableBlockers };
+    }
+    const companion = client();
+    const health = await companion.health();
+    if (!health.ok) {
+      return { status: 'helper-error', adapterId: this.id, error: health.error };
+    }
+    if (!health.value.ytdlp.ok) {
+      return { status: 'helper-error', adapterId: this.id, error: { code: 'ytdlp-missing', detail: health.value.ytdlp.error } };
+    }
+    const probed = await companion.probe(detected.site, detected.id);
+    if (!probed.ok) return { status: 'helper-error', adapterId: this.id, error: probed.error };
+    if (probed.value.error) return { status: 'source-error', adapterId: this.id, error: probed.value.error };
+    return {
+      status: 'resolved',
       adapterId: this.id,
-      blockers: ytdlpEnableBlockers,
-    });
+      site: detected.site,
+      id: detected.id,
+      title: probed.value.title,
+      durationSec: probed.value.durationSec,
+      formats: probed.value.formats,
+    };
   },
 };
