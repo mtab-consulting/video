@@ -13,10 +13,18 @@ import {
   describeCompanionError,
   estimateFromFormats,
 } from '../../common/site-import';
+import {
+  describeTape,
+  isTapeActive,
+  limitStatus,
+  type TapeState,
+} from '../../common/recording';
+import { pauseLocalCapture, startLocalCapture, stopLocalCapture } from '../recording-client';
 
 let tabId: number | null = null;
 let origin = '';
 let latestSession: TabSession | undefined;
+let tapes: TapeState[] = [];
 let refreshFlight: Promise<void> | null = null;
 let refreshAgain = false;
 
@@ -74,6 +82,27 @@ document.querySelector('#copy-report')?.addEventListener('click', () => {
   void copyReport();
 });
 
+document.querySelector('#record-tab')?.addEventListener('click', () => {
+  void startTabRecording();
+});
+
+document.querySelector('#record-pause')?.addEventListener('click', () => {
+  const tape = currentTape();
+  if (!tape) return;
+  pauseLocalCapture(tape.phase !== 'paused');
+  void send({ type: 'RECORD_TAPE_PAUSE', tapeId: tape.id, paused: tape.phase !== 'paused' }).then(() => refresh());
+});
+
+document.querySelector('#record-stop')?.addEventListener('click', () => {
+  const tape = currentTape();
+  if (!tape) return;
+  const local = stopLocalCapture(tape);
+  void local.then((result) => {
+    if (result.ok) return refresh();
+    void send({ type: 'RECORD_TAPE_STOP', tapeId: tape.id }).then(() => refresh());
+  });
+});
+
 void init();
 
 async function init(): Promise<void> {
@@ -87,6 +116,8 @@ async function init(): Promise<void> {
       });
     }
     window.setInterval(() => void refresh(), 1500);
+    // Таймер записи рисуется чаще опроса: время должно идти плавно.
+    window.setInterval(() => paintRecording(), 500);
     await refresh();
   } catch (error) {
     showFailure(error);
@@ -126,6 +157,9 @@ async function draw(): Promise<void> {
     listNode.replaceChildren();
     archivedNode.replaceChildren();
   }
+  const tapeResponse = await send<{ tapes?: TapeState[] }>({ type: 'GET_TAPES' });
+  tapes = Array.isArray(tapeResponse.tapes) ? tapeResponse.tapes : [];
+  paintRecording();
   if (tabId == null) {
     statusNode.textContent = 'Откройте вкладку с сайтом и нажмите кнопку расширения.';
     renderDownloadBar(undefined);
@@ -847,4 +881,131 @@ function heading(text: string): HTMLHeadingElement {
   const node = document.createElement('h2');
   node.textContent = text;
   return node;
+}
+
+/* ------------------------------------------------------------------ */
+/* Запись потока: панель, таймер, пауза и остановка                     */
+/* ------------------------------------------------------------------ */
+
+/** Запись текущей вкладки, если она есть. Иначе — любая активная запись. */
+function currentTape(): TapeState | undefined {
+  const forTab = tabId != null ? tapes.find((tape) => tape.tabId === tabId && isTapeActive(tape)) : undefined;
+  return forTab ?? tapes.find(isTapeActive);
+}
+
+function paintRecording(): void {
+  const panel = document.querySelector<HTMLElement>('#recording');
+  const titleNode = document.querySelector<HTMLElement>('#recording-title');
+  const detailNode = document.querySelector<HTMLElement>('#recording-detail');
+  const limitNode = document.querySelector<HTMLElement>('#recording-limit');
+  const pauseButton = document.querySelector<HTMLButtonElement>('#record-pause');
+  const stopButton = document.querySelector<HTMLButtonElement>('#record-stop');
+  const startButton = document.querySelector<HTMLButtonElement>('#record-tab');
+  const dot = document.querySelector<HTMLElement>('#recording-dot');
+  if (!panel || !titleNode || !detailNode || !limitNode || !pauseButton || !stopButton || !startButton) return;
+
+  const tape = currentTape();
+  const finished = tapes.find((item) => item.tabId === tabId && item.phase === 'saved');
+  const failed = tapes.find((item) => item.tabId === tabId && item.phase === 'failed' && item.error);
+
+  if (!tape) {
+    startButton.disabled = tabId == null;
+    startButton.textContent = 'Записать вкладку';
+    if (finished) {
+      panel.hidden = false;
+      dot?.classList.add('done');
+      titleNode.textContent = describeTape(finished).title;
+      detailNode.textContent = describeTape(finished).detail;
+      limitNode.hidden = true;
+      pauseButton.hidden = true;
+      stopButton.hidden = true;
+      return;
+    }
+    if (failed?.error) {
+      panel.hidden = false;
+      dot?.classList.remove('done');
+      dot?.classList.add('failed');
+      titleNode.textContent = 'Запись не удалась';
+      detailNode.textContent = `${failed.error.message} ${failed.error.action}`.trim();
+      limitNode.hidden = true;
+      pauseButton.hidden = true;
+      stopButton.hidden = true;
+      return;
+    }
+    panel.hidden = true;
+    return;
+  }
+
+  const view = describeTape(tape);
+  panel.hidden = false;
+  dot?.classList.remove('done', 'failed');
+  dot?.classList.toggle('paused', tape.phase === 'paused');
+  titleNode.textContent = view.title;
+  detailNode.textContent = view.detail;
+  const status = limitStatus(tape);
+  limitNode.hidden = !view.limit;
+  limitNode.textContent = view.limit || '';
+  limitNode.dataset.level = status.level;
+  pauseButton.hidden = false;
+  stopButton.hidden = false;
+  pauseButton.textContent = tape.phase === 'paused' ? 'Продолжить' : 'Пауза';
+  pauseButton.disabled = !view.canPause;
+  stopButton.disabled = !view.canStop;
+  stopButton.textContent = tape.phase === 'finalizing' ? 'Сохраняем…' : 'Стоп и сохранить';
+  startButton.disabled = true;
+  startButton.textContent = tape.mode === 'hls' ? 'Идёт запись HLS' : 'Идёт запись вкладки';
+}
+
+async function startTabRecording(): Promise<void> {
+  const button = document.querySelector<HTMLButtonElement>('#record-tab');
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Запрашиваем поток…';
+  }
+  const response = await send<{ ok?: boolean; error?: string; action?: string; code?: string; tape?: TapeState }>({
+    type: 'RECORD_TAB_START',
+    tabId,
+  });
+  if (response.ok === true) {
+    await refresh();
+    return;
+  }
+  // Chrome без активного вызова расширения на вкладке не даёт streamId.
+  // Тогда идём через выбор поверхности: это работает и без activeTab.
+  if (response.code === 'not-invoked' || response.code === 'unsupported') {
+    const viaDisplay = await send<{ ok?: boolean; error?: string; action?: string; code?: string }>({
+      type: 'RECORD_TAB_START',
+      tabId,
+      displayMedia: true,
+    });
+    if (viaDisplay.ok === true) {
+      statusNode.textContent = 'Запись идёт через выбор поверхности. Выберите эту вкладку и включите «Поделиться звуком вкладки».';
+      await refresh();
+      return;
+    }
+  }
+  // Firefox: tabCapture и offscreen-документа нет. Тогда запись ведёт сама панель.
+  const local = await startLocalRecording(response);
+  if (!local.ok) {
+    statusNode.textContent = [response.error, response.action, local.error].filter(Boolean).join(' ') || 'Запись не началась.';
+  }
+  await refresh();
+}
+
+async function startLocalRecording(previous: { error?: string; action?: string }): Promise<{ ok: boolean; error?: string }> {
+  if (tabId == null) return { ok: false, error: 'Откройте вкладку с видео.' };
+  const registered = await send<{ ok?: boolean; tape?: TapeState; error?: string }>({ type: 'RECORD_TAB_LOCAL', tabId });
+  const tape = registered.tape ?? tapes.find((item) => item.tabId === tabId && isTapeActive(item));
+  if (!tape) return { ok: false, error: registered.error ?? previous.error };
+  try {
+    const started = await startLocalCapture(tape);
+    if (started.ok) {
+      statusNode.textContent = 'Запись идёт в панели расширения. Держите панель открытой: Firefox останавливает захват вместе с ней.';
+      return { ok: true };
+    }
+    await send({ type: 'RECORD_TAPE_STOP', tapeId: tape.id });
+    return { ok: false, error: started.error ?? previous.error };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 }

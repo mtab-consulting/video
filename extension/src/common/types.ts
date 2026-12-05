@@ -156,6 +156,13 @@ export type DownloadTask = {
   state: DownloadPhase;
   filename?: string;
   savedPath?: string;
+  /** Запись потока: связанная tape, активное время и признак остановки по пределу. */
+  tapeId?: string;
+  recording?: boolean;
+  recordActiveMs?: number;
+  recordPaused?: boolean;
+  recordLimit?: 'time' | 'size';
+  recordNotice?: string;
   bytesReceived?: number;
   totalBytes?: number;
   expectedBytes?: number;

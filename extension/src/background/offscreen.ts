@@ -2,14 +2,17 @@ import browser from 'webextension-polyfill';
 import { assembleHls, type AssembleResult } from '../discovery/hls-assemble';
 import { canStreamToDisk, openDiskStream, type DiskStream } from './stream-store';
 import { readWholeFile, WholeFileError } from './whole-file';
+import { startCapture, type CaptureHandle } from './capture';
+import { failureFromDomError, type RecordingFailure } from '../common/recording';
 
 const releases = new Map<string, () => Promise<void>>();
 const recordings = new Map<string, AbortController>();
+const captures = new Map<string, CaptureHandle>();
 
 browser.runtime.onMessage.addListener(((message, _sender, sendResponse) => {
   if (!isRecord(message)) return undefined;
   if (message.type === 'OFFSCREEN_PING') {
-    sendResponse({ ok: true });
+    sendResponse({ ok: true, capture: typeof MediaRecorder !== 'undefined' });
     return undefined;
   }
   if (message.type === 'OFFSCREEN_REVOKE' && typeof message.url === 'string') {
@@ -22,6 +25,13 @@ browser.runtime.onMessage.addListener(((message, _sender, sendResponse) => {
   if (message.type === 'OFFSCREEN_STOP') {
     const taskId = typeof message.taskId === 'string' ? message.taskId : '';
     recordings.get(taskId)?.abort();
+    sendResponse({ ok: true });
+    return undefined;
+  }
+  if (message.type === 'OFFSCREEN_HLS_PAUSE') {
+    const taskId = typeof message.taskId === 'string' ? message.taskId : '';
+    const flag = pauseFlags.get(taskId);
+    if (flag) flag.value = message.paused === true;
     sendResponse({ ok: true });
     return undefined;
   }
@@ -43,6 +53,31 @@ browser.runtime.onMessage.addListener(((message, _sender, sendResponse) => {
       .catch((error: unknown) => sendResponse(failure(error)));
     return true;
   }
+  if (message.type === 'OFFSCREEN_CAPTURE_START') {
+    void beginCapture(message).then(sendResponse).catch((error: unknown) => sendResponse(failure(error)));
+    return true;
+  }
+  if (message.type === 'OFFSCREEN_CAPTURE_PAUSE') {
+    const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+    if (message.paused === true) captures.get(tapeId)?.pause();
+    else captures.get(tapeId)?.resume();
+    sendResponse({ ok: true });
+    return undefined;
+  }
+  if (message.type === 'OFFSCREEN_CAPTURE_STOP') {
+    const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+    void endCapture(tapeId, typeof message.reason === 'string' ? message.reason : undefined)
+      .then((result) => sendResponse(result))
+      .catch((error: unknown) => sendResponse(failure(error)));
+    return true;
+  }
+  if (message.type === 'OFFSCREEN_CAPTURE_RELEASE') {
+    const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+    const handle = captures.get(tapeId);
+    captures.delete(tapeId);
+    void Promise.resolve(handle?.release()).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: true }));
+    return true;
+  }
   if (message.type !== 'OFFSCREEN_SAVE') return undefined;
   void saveFile(message)
     .then((result) => sendResponse(result))
@@ -51,6 +86,71 @@ browser.runtime.onMessage.addListener(((message, _sender, sendResponse) => {
     });
   return true;
 }) as Parameters<typeof browser.runtime.onMessage.addListener>[0]);
+
+async function beginCapture(message: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+  if (!tapeId) return { ok: false, error: 'Нет идентификатора записи.' };
+  if (captures.has(tapeId)) return { ok: true, already: true };
+  const streamId = typeof message.streamId === 'string' ? message.streamId : undefined;
+  const started = await startCapture({
+    streamId,
+    displayMedia: message.displayMedia === true,
+    onProgress: (snapshot) => {
+      void browser.runtime.sendMessage({
+        type: 'TAB_RECORD_PROGRESS',
+        tapeId,
+        bytes: snapshot.bytes,
+        chunks: snapshot.chunks,
+        paused: snapshot.paused,
+        mimeType: snapshot.mimeType,
+        audio: snapshot.audio,
+      }).catch(() => undefined);
+    },
+    onEnded: (reason) => {
+      void browser.runtime.sendMessage({ type: 'TAB_RECORD_ENDED', tapeId, reason }).catch(() => undefined);
+    },
+  });
+  if ('error' in started) {
+    return { ok: false, error: started.error.message, action: started.error.action, code: started.error.code };
+  }
+  captures.set(tapeId, started.handle);
+  const snapshot = started.handle.snapshot();
+  void browser.runtime.sendMessage({
+    type: 'TAB_RECORD_PROGRESS',
+    tapeId,
+    bytes: snapshot.bytes,
+    chunks: snapshot.chunks,
+    paused: snapshot.paused,
+    mimeType: snapshot.mimeType,
+    audio: snapshot.audio,
+  }).catch(() => undefined);
+  void browser.runtime.sendMessage({ type: 'TAB_RECORD_STARTED', tapeId }).catch(() => undefined);
+  return { ok: true, mimeType: snapshot.mimeType, audio: snapshot.audio };
+}
+
+async function endCapture(tapeId: string, reason: string | undefined): Promise<Record<string, unknown>> {
+  const handle = captures.get(tapeId);
+  if (!handle) return { ok: false, error: 'Запись уже закрыта.', code: 'internal' };
+  captures.delete(tapeId);
+  const result = await handle.stop();
+  if (!result.ok) {
+    await handle.release();
+    const error: RecordingFailure | undefined = result.error;
+    return { ok: false, error: error?.message, action: error?.action, code: error?.code ?? 'internal', reason };
+  }
+  const url = result.url || '';
+  if (!url) return { ok: false, error: 'Файл записи не создан.', code: 'internal' };
+  releases.set(url, () => handle.release());
+  return {
+    ok: true,
+    objectUrl: url,
+    size: result.size,
+    mimeType: result.mimeType,
+    chunks: result.chunks,
+    notice: result.notice,
+    reason,
+  };
+}
 
 async function assembleFile(message: Record<string, unknown>): Promise<Record<string, unknown>> {
   const job = readJob(message);
@@ -73,6 +173,9 @@ async function assembleFile(message: Record<string, unknown>): Promise<Record<st
 async function recordFile(message: Record<string, unknown>, signal: AbortSignal): Promise<void> {
   const job = readJob(message);
   if (!job.url || job.tabId == null || !job.taskId) return;
+  const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+  const paused = { value: false };
+  pauseFlags.set(job.taskId, paused);
   const disk = await tryDisk();
   let objectUrl = '';
   try {
@@ -80,19 +183,49 @@ async function recordFile(message: Record<string, unknown>, signal: AbortSignal)
       variantUrl: job.variantUrl,
       referrer: job.referrer,
       sink: disk?.sink,
-      record: { signal },
+      record: {
+        signal,
+        paused: () => paused.value,
+        maxSeconds: typeof message.maxSeconds === 'number' ? message.maxSeconds : undefined,
+        maxBytes: typeof message.maxBytes === 'number' ? message.maxBytes : undefined,
+        onTick: (tick) => {
+          void browser.runtime.sendMessage({
+            type: 'HLS_RECORD_TICK',
+            tapeId,
+            tabId: job.tabId,
+            taskId: job.taskId,
+            bytes: tick.bytes,
+            segments: tick.segments,
+            durationSec: tick.durationSec,
+            gaps: tick.gaps,
+            discontinuities: tick.discontinuities,
+          }).catch(() => undefined);
+        },
+      },
       onProgress: (progress) => reportSegments(job, progress.doneSegments, progress.totalSegments),
     });
     const saved = await publish(disk, file, job.filename);
     objectUrl = typeof saved.objectUrl === 'string' ? saved.objectUrl : '';
-    await browser.runtime.sendMessage({ type: 'ASSEMBLE_READY', tabId: job.tabId, taskId: job.taskId, notice: file.notice, ...saved });
+    await browser.runtime.sendMessage({
+      type: 'ASSEMBLE_READY',
+      tabId: job.tabId,
+      taskId: job.taskId,
+      tapeId,
+      notice: file.notice,
+      limit: file.limit,
+      ...saved,
+    });
   } catch (error) {
     if (objectUrl) await forget(objectUrl);
     else await disk?.abort();
     const failed = failure(error);
-    await browser.runtime.sendMessage({ type: 'ASSEMBLE_READY', tabId: job.tabId, taskId: job.taskId, ...failed }).catch(() => undefined);
+    await browser.runtime.sendMessage({ type: 'ASSEMBLE_READY', tabId: job.tabId, taskId: job.taskId, tapeId, ...failed }).catch(() => undefined);
+  } finally {
+    pauseFlags.delete(job.taskId);
   }
 }
+
+const pauseFlags = new Map<string, { value: boolean }>();
 
 async function forget(url: string): Promise<void> {
   const release = releases.get(url);
@@ -157,9 +290,10 @@ function rememberBytes(bytes: Uint8Array, mime: string): string {
 }
 
 function failure(error: unknown): Record<string, unknown> {
-  return error instanceof WholeFileError
-    ? { ok: false, error: error.message, action: error.action, code: error.code }
-    : { ok: false, error: error instanceof Error ? error.message : String(error), action: 'Нажмите «Повторить».', code: 'network' };
+  if (error instanceof WholeFileError) return { ok: false, error: error.message, action: error.action, code: error.code };
+  const dom = failureFromDomError(error);
+  if (dom.code !== 'internal') return { ok: false, error: dom.message, action: dom.action, code: dom.code };
+  return { ok: false, error: error instanceof Error ? error.message : String(error), action: 'Нажмите «Повторить».', code: 'network' };
 }
 
 async function saveFile(message: Record<string, unknown>): Promise<Record<string, unknown>> {

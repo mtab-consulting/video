@@ -19,18 +19,32 @@
       <span id="download-label"></span>
     </div>
     <p class="status" id="status" data-testid="status">Проверка доступа…</p>
-    <section id="grant-row" class="grant" hidden>
-      <button type="button" id="grant" data-testid="grant-access">Предоставить доступ к этому сайту</button>
-      <p class="hint">Разрешение нужно, чтобы читать медиаэлементы и адреса запросов. История и файлы никуда не отправляются.</p>
+    <section id="recording" class="recording" data-testid="recording-panel" hidden>
+      <div class="recording-head">
+        <span class="recording-dot" id="recording-dot" aria-hidden="true"></span>
+        <strong id="recording-title" data-testid="recording-title">Запись</strong>
+      </div>
+      <p id="recording-detail" class="recording-detail" data-testid="recording-detail"></p>
+      <p id="recording-limit" class="recording-limit" data-testid="recording-limit" hidden></p>
+      <div class="recording-actions">
+        <button type="button" id="record-pause" data-testid="record-pause" class="secondary">Пауза</button>
+        <button type="button" id="record-stop" data-testid="record-stop" class="danger">Стоп и сохранить</button>
+      </div>
     </section>
     <div class="actions">
       <button type="button" id="scan" data-testid="scan">Сканировать</button>
+      <button type="button" id="record-tab" data-testid="record-tab" class="record-button">Записать вкладку</button>
       <div class="menu">
         <button type="button" id="open-editor" data-testid="open-editor" aria-expanded="false" aria-haspopup="menu">Нарезать</button>
         <div id="cut-panel" class="menu-panel" role="menu" hidden></div>
       </div>
       <button type="button" id="reload" data-testid="reload-monitoring">Перезагрузить с мониторингом</button>
     </div>
+    <p id="record-hint" class="hint" data-testid="record-hint">Запись вкладки берёт звук и картинку из этой вкладки и продолжается, пока окно расширения закрыто. Значок «REC» на иконке расширения показывает, что запись идёт.</p>
+    <section id="grant-row" class="grant" hidden>
+      <button type="button" id="grant" data-testid="grant-access">Предоставить доступ к этому сайту</button>
+      <p class="hint">Разрешение нужно, чтобы читать медиаэлементы и адреса запросов. История и файлы никуда не отправляются.</p>
+    </section>
     <section id="diagnostics" data-testid="diagnostics"></section>
     <p id="segments" class="segments" data-testid="segment-count" hidden></p>
     <section id="list" data-testid="candidate-list"></section>

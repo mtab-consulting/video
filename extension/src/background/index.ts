@@ -31,6 +31,32 @@ import { assembleHls } from '../discovery/hls-assemble';
 import { probeMedia } from '../discovery/probe';
 import { canStreamToDisk, openDiskStream } from './stream-store';
 import { isShortFile, readWholeFile, WholeFileError } from './whole-file';
+import {
+  createTape,
+  isTapeActive,
+  maxBytesFor,
+  maxSecondsFor,
+  recordingFailure,
+  restrictUrlReason,
+  RECORDING_ERRORS,
+  type RecordingFailure,
+  type TapeState,
+} from '../common/recording';
+import { findTape, patchTape, readTapes, upsertTape } from './tape-store';
+import {
+  noteTabEnded,
+  noteTabProgress,
+  pauseTabRecord,
+  refreshIndicator,
+  registerHlsStop,
+  releaseHlsStop,
+  registerLocalTape,
+  startTabRecord,
+  stopTabRecord,
+  tapesSnapshot,
+  hlsActiveMs,
+  hlsPauseFlag,
+} from './record-manager';
 
 const localStops = new Map<string, AbortController>();
 let eventHolders = 0;
@@ -289,9 +315,26 @@ try {
     cache.delete(tabId);
     if (lastTargetTabId === tabId) lastTargetTabId = null;
     void browser.storage.session.remove(storageKey(tabId)).catch(() => undefined);
+    void stopTapesForClosedTab(tabId);
   });
 } catch (error) {
   console.warn('tabs.onRemoved недоступен', error);
+}
+
+/** Вкладку закрыли во время записи: спасаем то, что уже записано, и не оставляем «висящий» индикатор. */
+async function stopTapesForClosedTab(tabId: number): Promise<void> {
+  try {
+    const tapes = (await readTapes()).filter((tape) => tape.tabId === tabId && isTapeActive(tape));
+    for (const tape of tapes) {
+      if (tape.mode === 'tab') {
+        await patchTape(tape.id, { notice: 'Вкладка закрылась: запись остановлена.' });
+      }
+      await stopTabRecord(tape.id);
+    }
+    await refreshIndicator();
+  } catch (error) {
+    console.warn('Не удалось остановить запись закрытой вкладки', error);
+  }
 }
 
 try {
@@ -388,6 +431,64 @@ async function openEditorBeside(tabId: number | null, source = '', notice = ''):
 async function handleMessage(message: unknown, sender: browser.Runtime.MessageSender): Promise<Record<string, unknown>> {
   if (!isRecord(message) || typeof message.type !== 'string') return { ok: false, error: 'Неизвестное сообщение.' };
   switch (message.type) {
+    case 'TAB_RECORD_STARTED': {
+      const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+      if (tapeId) await patchTape(tapeId, { phase: 'recording', startedAt: Date.now() });
+      await refreshIndicator();
+      return { ok: true };
+    }
+    case 'TAB_RECORD_PROGRESS': {
+      await noteTabProgress({
+        tapeId: typeof message.tapeId === 'string' ? message.tapeId : '',
+        bytes: typeof message.bytes === 'number' ? message.bytes : undefined,
+        paused: typeof message.paused === 'boolean' ? message.paused : undefined,
+        mimeType: typeof message.mimeType === 'string' ? message.mimeType : undefined,
+      });
+      return { ok: true };
+    }
+    case 'TAB_RECORD_ENDED': {
+      await noteTabEnded(
+        typeof message.tapeId === 'string' ? message.tapeId : '',
+        typeof message.reason === 'string' ? message.reason : 'Поток вкладки закрылся.',
+      );
+      return { ok: true };
+    }
+    case 'TAB_RECORD_LOCAL_SAVED': {
+      const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+      if (!tapeId) return { ok: true };
+      const existing = await findTape(tapeId);
+      if (existing) {
+        await patchTape(tapeId, {
+          phase: 'saved',
+          bytes: typeof message.bytes === 'number' ? message.bytes : existing.bytes,
+          filename: typeof message.filename === 'string' ? message.filename : existing.filename,
+          notice: typeof message.notice === 'string' ? message.notice : existing.notice,
+          activeMs: typeof message.activeMs === 'number' ? message.activeMs : existing.activeMs,
+        });
+      }
+      await refreshIndicator();
+      return { ok: true };
+    }
+    case 'HLS_RECORD_TICK': {      const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+      const tabId = typeof message.tabId === 'number' ? message.tabId : null;
+      const taskId = typeof message.taskId === 'string' ? message.taskId : '';
+      if (tapeId) {
+        await patchTape(tapeId, {
+          bytes: typeof message.bytes === 'number' ? message.bytes : undefined,
+          segments: typeof message.segments === 'number' ? message.segments : undefined,
+        });
+        await refreshIndicator();
+      }
+      if (tabId != null && taskId) {
+        await updateDownload(tabId, taskId, (currentTask) => {
+          if (currentTask.state === 'failed' || currentTask.state === 'completed') return;
+          if (typeof message.bytes === 'number') currentTask.bytesReceived = message.bytes;
+          if (typeof message.segments === 'number') currentTask.segmentDone = message.segments;
+          currentTask.updatedAt = Date.now();
+        });
+      }
+      return { ok: true };
+    }
     case 'HAS_ORIGIN': {
       const origin = typeof message.origin === 'string' ? message.origin : '';
       const allowed = origin ? await browser.permissions.contains({ origins: [hostPermissionPattern(origin)] }).catch(() => false) : false;
@@ -510,6 +611,11 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
       const tabId = typeof message.tabId === 'number' ? message.tabId : null;
       const taskId = typeof message.taskId === 'string' ? message.taskId : '';
       if (tabId == null || !taskId) return { ok: false, error: 'Нет записи, которую можно остановить.' };
+      const task = (await load(tabId)).downloads.find((item) => item.id === taskId);
+      if (task?.tapeId) {
+        const tape = await stopTabRecord(task.tapeId);
+        return { ok: true, tape, tapes: await tapesSnapshot(), session: await load(tabId) };
+      }
       const local = localStops.get(taskId);
       if (local) local.abort();
       else {
@@ -518,9 +624,104 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
       }
       return { ok: true, session: await load(tabId) };
     }
+    case 'RECORD_TAB_START': {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : await resolveTabId();
+      if (tabId == null) return { ok: false, error: 'Откройте вкладку с видео.' };
+      const tab = await tabSummary(tabId);
+      const result = await startTabRecord({
+        tabId,
+        tabTitle: tab.title,
+        pageUrl: tab.url,
+        streamId: typeof message.streamId === 'string' ? message.streamId : undefined,
+        displayMedia: message.displayMedia === true,
+      });
+      return {
+        ok: result.ok,
+        tape: result.tape,
+        tapes: await tapesSnapshot(),
+        error: result.error?.message,
+        action: result.error?.action,
+        code: result.error?.code,
+      };
+    }
+    case 'RECORD_TAB_LOCAL': {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : await resolveTabId();
+      if (tabId == null) return { ok: false, error: 'Откройте вкладку с видео.', code: 'restricted-url' };
+      const tab = await tabSummary(tabId);
+      if (!tab.url) {
+        return {
+          ok: false,
+          error: 'Эту вкладку браузер не отдаёт в захват.',
+          action: 'Откройте обычную http(s)-страницу с видео: служебные страницы и вкладки расширения не захватываются.',
+          code: 'restricted-url',
+        };
+      }
+      const restricted = restrictUrlReason(tab.url);
+      if (restricted) return { ok: false, error: restricted.message, action: restricted.action, code: restricted.code };
+      const tape = await registerLocalTape({ tabId, tabTitle: tab.title, pageUrl: tab.url });
+      return { ok: true, tape, tapes: await tapesSnapshot() };
+    }
+    case 'RECORD_TAB_PAUSE': {
+      const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+      if (!tapeId) return { ok: false, error: 'Нет записи.' };
+      const tape = await pauseTabRecord(tapeId, message.paused === true);
+      return { ok: Boolean(tape), tape, tapes: await tapesSnapshot() };
+    }
+    case 'RECORD_TAB_STOP': {
+      const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+      if (!tapeId) return { ok: false, error: 'Нет записи.' };
+      if (!(await findTape(tapeId))) return { ok: false, error: 'Запись не найдена.' };
+      // Обе ветки идут через один остановщик: он сам выбирает путь по mode.
+      const tape = await stopTabRecord(tapeId);
+      return { ok: Boolean(tape), tape, tapes: await tapesSnapshot() };
+    }
+    case 'RECORD_START_HLS': {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : await resolveTabId();
+      const candidateId = typeof message.candidateId === 'string' ? message.candidateId : '';
+      const variantUrl = typeof message.variantUrl === 'string' ? message.variantUrl : undefined;
+      if (tabId == null || !candidateId) return { ok: false, error: 'Не выбран источник.' };
+      const task = await downloadHls(tabId, candidateId, variantUrl);
+      const tape = task.tapeId ? await findTape(task.tapeId) : undefined;
+      return {
+        ok: task.state !== 'failed' && task.state !== 'unsupported',
+        tape,
+        task,
+        tapes: await tapesSnapshot(),
+        session: await load(tabId),
+        error: task.error,
+        action: task.action,
+      };
+    }
+    case 'RECORD_TAPE_STOP': {
+      const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+      if (!tapeId) return { ok: false, error: 'Нет записи.' };
+      const tape = await stopTabRecord(tapeId);
+      return { ok: Boolean(tape), tape, tapes: await tapesSnapshot() };
+    }
+    case 'RECORD_TAPE_PAUSE': {
+      const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+      if (!tapeId) return { ok: false, error: 'Нет записи.' };
+      const tape = await pauseTabRecord(tapeId, message.paused === true);
+      return { ok: Boolean(tape), tape, tapes: await tapesSnapshot() };
+    }
+    case 'GET_TAPES': {
+      return { ok: true, tapes: await tapesSnapshot(), captureSupported: typeof URL.createObjectURL === 'function' };
+    }
     case 'ASSEMBLE_READY': {
       const tabId = typeof message.tabId === 'number' ? message.tabId : null;
       const taskId = typeof message.taskId === 'string' ? message.taskId : '';
+      const tapeId = typeof message.tapeId === 'string' ? message.tapeId : '';
+      if (tapeId && message.ok !== true) {
+        await patchTape(tapeId, {
+          phase: 'failed',
+          error: recordingFailure(
+            typeof message.code === 'string' && message.code in RECORDING_ERRORS ? message.code as RecordingFailure['code'] : 'internal',
+            typeof message.error === 'string' ? message.error : 'Запись не сохранилась.',
+            typeof message.action === 'string' ? message.action : 'Нажмите «Повторить запись».',
+          ),
+        });
+        await refreshIndicator();
+      }
       if (tabId == null || !taskId) return { ok: false };
       if (message.ok !== true || typeof message.objectUrl !== 'string') {
         await updateDownload(tabId, taskId, (currentTask) => {
@@ -544,6 +745,16 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
             await browser.runtime.sendMessage({ type: 'OFFSCREEN_REVOKE', url: objectUrl }).catch(() => undefined);
           },
         });
+        if (tapeId) {
+          await patchTape(tapeId, {
+            phase: 'saved',
+            bytes: typeof message.size === 'number' ? message.size : undefined,
+            filename: typeof message.filename === 'string' ? message.filename : undefined,
+            notice: typeof message.notice === 'string' ? message.notice : undefined,
+            limit: message.limit === 'time' || message.limit === 'size' ? message.limit : undefined,
+          });
+          await refreshIndicator();
+        }
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);
         await updateDownload(tabId, taskId, (currentTask) => {
@@ -553,6 +764,10 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
           currentTask.action = 'Нажмите «Повторить запись».';
           currentTask.updatedAt = Date.now();
         });
+        if (tapeId) {
+          await patchTape(tapeId, { phase: 'failed', error: recordingFailure('internal', text) });
+          await refreshIndicator();
+        }
       }
       return { ok: true };
     }
@@ -949,17 +1164,20 @@ async function downloadHls(tabId: number, candidateId: string, variantUrl?: stri
     }
     const task = failed('', '');
     task.state = 'assembling';
+    task.recording = true;
     task.error = undefined;
     task.action = 'Идёт запись с текущего момента. Начало эфира, которого уже нет в окне, в файл не входит.';
     task.filename = filenameForAssembled(candidate.title, candidate.url, 'ts');
     await rememberTask(tabId, task);
-    await startRecording({
+    const stored = await startHlsCapture({
       tabId,
-      taskId: task.id,
-      url: candidate.url,
+      task,
+      candidate,
       variantUrl: allowedVariant,
-      filename: task.filename,
-      referrer: candidate.pageUrl,
+    });
+    await updateDownload(tabId, task.id, (currentTask) => {
+      currentTask.tapeId = stored.id;
+      currentTask.recording = true;
     });
     return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
   }
@@ -1066,6 +1284,62 @@ async function assembleAndSave(input: {
   return result;
 }
 
+const tapeStartedAt = new Map<string, number>();
+
+/**
+ * Живая HLS-запись: заводим запись (tape) в session storage и запускаем цикл
+ * догрузки. Остановка идёт через `stopTabRecord`/`STOP_HLS`.
+ */
+async function startHlsCapture(input: {
+  tabId: number;
+  task: DownloadTask;
+  candidate: Candidate;
+  variantUrl?: string;
+}): Promise<TapeState> {
+  const tape = createTape({
+    id: newTapeId('rec'),
+    mode: 'hls',
+    tabId: input.tabId,
+    tabTitle: input.candidate.title || (await tabTitleOf(input.tabId)),
+    pageUrl: input.candidate.pageUrl || input.candidate.url,
+  });
+  const stored: TapeState = {
+    ...tape,
+    phase: 'recording',
+    startedAt: Date.now(),
+    filename: input.task.filename,
+    segments: 0,
+    taskId: input.task.id,
+    notice: 'Сохранено с момента записи, не с начала эфира.',
+  };
+  await upsertTape(stored);
+  await refreshIndicator();
+  await startRecording({
+    tabId: input.tabId,
+    taskId: input.task.id,
+    url: input.candidate.url || '',
+    variantUrl: input.variantUrl,
+    filename: input.task.filename,
+    referrer: input.candidate.pageUrl,
+    tape: {
+      id: stored.id,
+      pause: hlsPauseFlag(stored.id),
+      activeMs: () => hlsActiveMs(stored.id, stored.startedAt),
+    },
+  });
+  return stored;
+}
+
+/** Название вкладки для индикатора записи: без него запись выглядит безымянной. */
+async function tabTitleOf(tabId: number): Promise<string> {
+  try {
+    const tab = await browser.tabs.get(tabId);
+    return tab.title || '';
+  } catch {
+    return '';
+  }
+}
+
 async function startRecording(input: {
   tabId: number;
   taskId: string;
@@ -1073,19 +1347,23 @@ async function startRecording(input: {
   variantUrl?: string;
   filename?: string;
   referrer?: string;
+  tape?: { id: string; pause: { value: boolean }; activeMs: () => number };
 }): Promise<void> {
+  if (input.tape) tapeStartedAt.set(input.tape.id, Date.now());
   if (typeof URL.createObjectURL === 'function') {
     const controller = new AbortController();
     localStops.set(input.taskId, controller);
+    if (input.tape) registerHlsStop(input.tape.id, controller, tapeStartedAt.get(input.tape.id) ?? Date.now());
     holdEventPage();
     void recordLocally(input, controller.signal).finally(() => {
       localStops.delete(input.taskId);
+      if (input.tape) releaseHlsStop(input.tape.id);
       releaseEventPage();
     });
     return;
   }
   await ensureOffscreen();
-  const response = await browser.runtime.sendMessage({ type: 'OFFSCREEN_RECORD', ...input });
+  const response = await browser.runtime.sendMessage({ type: 'OFFSCREEN_RECORD', tapeId: input.tape?.id, ...input });
   if (!isRecord(response) || response.ok !== true) {
     await updateDownload(input.tabId, input.taskId, (currentTask) => {
       currentTask.state = 'failed';
@@ -1103,14 +1381,30 @@ async function recordLocally(input: {
   variantUrl?: string;
   filename?: string;
   referrer?: string;
+  tape?: { id: string; pause: { value: boolean }; activeMs: () => number };
 }, signal: AbortSignal): Promise<void> {
   const disk = await tryOpenDisk();
+  const tape = input.tape;
+  // Обновляя activeMs, обязательно сдвигаем startedAt: иначе `activeMsOf`
+  // прибавит прошедшее время второй раз и таймер «убежит» вперёд.
+  const flushTape = async (patch: Partial<TapeState>): Promise<void> => {
+    if (!tape) return;
+    await patchTape(tape.id, { ...patch, activeMs: tape.activeMs(), startedAt: Date.now() }).then(() => refreshIndicator()).catch(() => undefined);
+  };
   try {
     const file = await assembleHls(input.url, {
       variantUrl: input.variantUrl,
       referrer: input.referrer,
       sink: disk?.sink,
-      record: { signal },
+      record: {
+        signal,
+        paused: tape ? () => tape.pause.value : undefined,
+        maxSeconds: maxSecondsFor('hls'),
+        maxBytes: maxBytesFor('hls'),
+        onTick: (tick) => {
+          void flushTape({ bytes: tick.bytes, segments: tick.segments });
+        },
+      },
       onProgress: (progress) => {
         const now = Date.now();
         const finished = progress.totalSegments > 0 && progress.doneSegments === progress.totalSegments;
@@ -1121,11 +1415,14 @@ async function recordLocally(input: {
           currentTask.state = 'assembling';
           currentTask.segmentDone = progress.doneSegments;
           if (progress.totalSegments > 0) currentTask.segmentTotal = progress.totalSegments;
+          currentTask.bytesReceived = progress.receivedBytes;
+          currentTask.recordActiveMs = tape?.activeMs();
           currentTask.updatedAt = now;
         });
       },
     });
     const filename = filenameForAssembled(undefined, input.url, file.extension);
+    await flushTape({ phase: 'finalizing', bytes: file.size, segments: file.segmentCount, filename, notice: file.notice, limit: file.limit });
     if (disk) {
       const saved = await disk.finish();
       await deliverObjectUrl({
@@ -1137,6 +1434,7 @@ async function recordLocally(input: {
         notice: file.notice,
         revoke: () => disk.release(),
       });
+      await flushTape({ phase: 'saved', bytes: saved.size, filename, notice: file.notice, limit: file.limit });
       return;
     }
     await saveBlob(input.tabId, input.taskId, file.bytes, filename, file.mime);
@@ -1145,10 +1443,12 @@ async function recordLocally(input: {
         if (currentTask.state === 'completed') currentTask.action = file.notice;
       });
     }
+    await flushTape({ phase: 'saved', bytes: file.size, filename, notice: file.notice, limit: file.limit });
   } catch (error) {
     await disk?.abort();
     const message = error instanceof Error ? error.message : String(error);
     const action = error instanceof WholeFileError ? error.action : 'Нажмите «Повторить запись».';
+    await flushTape({ phase: 'failed', error: recordingFailureForError(error, message, action) });
     await updateDownload(input.tabId, input.taskId, (currentTask) => {
       if (currentTask.state === 'completed') return;
       currentTask.state = 'failed';
@@ -1157,6 +1457,17 @@ async function recordLocally(input: {
       currentTask.updatedAt = Date.now();
     });
   }
+}
+
+function recordingFailureForError(error: unknown, message: string, action: string): RecordingFailure {
+  if (!(error instanceof WholeFileError)) return recordingFailure('internal', message, action);
+  if (error.code === 'too-large') return recordingFailure('too-large', message, action);
+  if (error.code === 'network') return recordingFailure('network', message, action);
+  if (error.code === 'incomplete') return recordingFailure('no-media', message, action);
+  if (error.code === 'http' && /401|403|отклонил|авторизац/i.test(`${error.message} ${error.action}`)) {
+    return recordingFailure('auth', message, action);
+  }
+  return recordingFailure('internal', message, action);
 }
 
 async function deliverObjectUrl(input: {
@@ -1800,4 +2111,8 @@ function isScanBatch(value: unknown): value is ScanBatch {
 
 function newTaskId(): string {
   return `dl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function newTapeId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
