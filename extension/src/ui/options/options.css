@@ -20,3 +20,108 @@ button {
   padding: 8px 12px;
   cursor: pointer;
 }
+
+.warning {
+  border: 1px solid #d9a13b;
+  border-left: 4px solid #b56a00;
+  background: #fff8ec;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.warning ul {
+  margin: 8px 0;
+  padding-left: 20px;
+}
+
+.warning li {
+  margin: 4px 0;
+}
+
+.switch {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 14px 0 6px;
+  font-weight: 600;
+}
+
+.field {
+  display: block;
+  margin: 12px 0;
+}
+
+.field span {
+  display: block;
+  font-size: 13px;
+  color: #445;
+  margin-bottom: 4px;
+}
+
+.field input {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  padding: 8px 10px;
+  border: 1px solid #cdd6db;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+
+button.secondary {
+  background: #e5eeef;
+  color: #123;
+}
+
+.helper-status {
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 10px 0;
+  font-size: 14px;
+  line-height: 1.45;
+  background: #eef2f4;
+}
+
+.helper-status[data-state="ready"] {
+  background: #e7f6ef;
+  border: 1px solid #9fd6bb;
+}
+
+.helper-status[data-state="broken"] {
+  background: #fdeeee;
+  border: 1px solid #e7aaa9;
+}
+
+.install {
+  margin: 12px 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.install summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.hint {
+  color: #555f66;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+code {
+  background: #eef2f4;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 12.5px;
+}

@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -96,8 +96,40 @@ function copyEditor(outDir: string): void {
   cpSync(editorDist, path.join(outDir, 'editor'), { recursive: true });
 }
 
-function copyStatic(outDir: string, manifest: string): void {
-  mkdirSync(path.join(outDir, 'icons'), { recursive: true });
+/**
+ * Helper — отдельный процесс, поэтому собирается в ESM, а не в IIFE, и лежит
+ * вне пакетов расширения: магазины не должны видеть исполнитель yt-dlp.
+ */
+async function buildHelper(outDir: string): Promise<void> {
+  mkdirSync(outDir, { recursive: true });
+  await build({
+    configFile: false,
+    root,
+    publicDir: false,
+    logLevel: 'warn',
+    build: {
+      outDir,
+      emptyOutDir: false,
+      sourcemap: false,
+      minify: false,
+      target: 'node20',
+      ssr: true,
+      lib: {
+        entry: path.join(root, 'helper/main.ts'),
+        formats: ['es'],
+        fileName: () => 'uvd-companion.mjs',
+      },
+      rollupOptions: {
+        external: [/^node:/],
+        output: { inlineDynamicImports: true },
+      },
+    },
+  });
+  // Vite в ssr-режиме называет файл по entry. Переименовываем в стабильное имя.
+  renameSync(path.join(outDir, 'main.js'), path.join(outDir, 'uvd-companion.mjs'));
+}
+
+function copyStatic(outDir: string, manifest: string): void {  mkdirSync(path.join(outDir, 'icons'), { recursive: true });
   for (const size of [16, 32, 48, 128]) writeIcon(path.join(outDir, 'icons', `icon${size}.png`), size);
   cpSync(path.join(root, 'extension/src/ui/popup/popup.html'), path.join(outDir, 'popup.html'));
   cpSync(path.join(root, 'extension/src/ui/popup/popup.css'), path.join(outDir, 'popup.css'));
@@ -109,8 +141,10 @@ function copyStatic(outDir: string, manifest: string): void {
 
 const chromeDir = path.join(root, 'dist/chrome');
 const firefoxDir = path.join(root, 'dist/firefox');
+const helperDir = path.join(root, 'dist/helper');
 rmSync(chromeDir, { recursive: true, force: true });
 rmSync(firefoxDir, { recursive: true, force: true });
+rmSync(helperDir, { recursive: true, force: true });
 mkdirSync(chromeDir, { recursive: true });
 
 for (const [index, [entry, fileName]] of entries.entries()) {
@@ -120,4 +154,5 @@ copyStatic(chromeDir, 'chrome.json');
 copyEditor(chromeDir);
 cpSync(chromeDir, firefoxDir, { recursive: true });
 copyStatic(firefoxDir, 'firefox.json');
-console.log('Сборки готовы: dist/chrome и dist/firefox');
+await buildHelper(helperDir);
+console.log('Сборки готовы: dist/chrome, dist/firefox и dist/helper');

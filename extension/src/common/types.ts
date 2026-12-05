@@ -1,3 +1,5 @@
+import type { CompanionError, CompanionFormat, QualityChoice } from './site-import';
+
 export type SourceType =
   | 'direct'
   | 'hls'
@@ -7,6 +9,7 @@ export type SourceType =
   | 'webrtc'
   | 'websocket'
   | 'screen-recording'
+  | 'page'
   | 'unknown';
 
 export type DetectionOrigin =
@@ -22,7 +25,8 @@ export type DetectionOrigin =
   | 'site-adapter'
   | 'manual';
 
-export type Downloadability = 'direct' | 'assemble' | 'record-only' | 'unsupported' | 'unknown';
+/** `companion` — нужен локальный helper: расширение само такой ролик не скачает. */
+export type Downloadability = 'direct' | 'assemble' | 'record-only' | 'companion' | 'unsupported' | 'unknown';
 
 export type ValidationState = 'unverified' | 'valid' | 'expired' | 'forbidden' | 'not-found' | 'error';
 
@@ -43,7 +47,8 @@ export type DiagnosticCode =
   | 'CORS_OR_HEADER_RESTRICTION'
   | 'AUDIO_VIDEO_SEPARATE'
   | 'DOWNLOAD_LIMITATION'
-  | 'LIVE_WINDOW_ONLY';
+  | 'LIVE_WINDOW_ONLY'
+  | 'SITE_IMPORT_AVAILABLE';
 
 export type Variant = {
   id: string;
@@ -110,6 +115,16 @@ export type Candidate = {
   role?: CandidateRole;
   segmentCount?: number;
   live?: boolean;
+  /** Площадочный источник: сюда кладётся ссылка на страницу ролика. */
+  importSite?: 'youtube' | 'vk';
+  importId?: string;
+  importUrl?: string;
+  /** Результат пробы helper'а: переживает перерисовку popup'а. */
+  importFormats?: CompanionFormat[];
+  importChoices?: QualityChoice[];
+  importError?: CompanionError;
+  importUploader?: string;
+  importChecked?: boolean;
 };
 
 export type DiagnosticItem = {
@@ -149,6 +164,9 @@ export type DownloadTask = {
   browserDownloadId?: number;
   segmentDone?: number;
   segmentTotal?: number;
+  /** Задача helper'а и выбранное качество для площадочного источника. */
+  companionJobId?: string;
+  companionChoice?: string;
   updatedAt: number;
 };
 

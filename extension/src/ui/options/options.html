@@ -18,6 +18,62 @@
         Для CDN, куда плеер перенаправляет файл, может понадобиться отдельное разрешение — оно запрашивается в окне расширения.
       </p>
       <ul id="origins"></ul>
+
+      <h2>Импорт с YouTube и VK (локальный helper)</h2>
+      <p>
+        YouTube и VK отдают плееру фрагменты через MediaSource: готового файла или m3u8 в сети нет.
+        Такие ролики скачивает отдельный помощник <code>uvd-companion</code> на вашей машине — он вызывает
+        <code>yt-dlp</code>. Расширение передаёт помощнику только ссылку на ролик и выбранное качество.
+        Данные не уходят никуда, кроме самих сайтов.
+      </p>
+      <section class="warning" id="site-warning">
+        <strong>Функция выключена по умолчанию и требует явного согласия.</strong>
+        <ul>
+          <li>Условия использования YouTube запрещают скачивание иначе, чем кнопкой самого сайта. Автоматический доступ мимо публичных интерфейсов тоже под запретом; исключение «если разрешает закон» юристом не проверялось.</li>
+          <li>Не установлено, считается ли вычисление параметров <code>sig</code> и <code>n</code> техническим средством защиты по ст. 1299 ГК РФ и нормам стран продажи.</li>
+          <li>Chrome Web Store и Firefox AMO могут не пропустить продукт, в котором извлекатель YouTube можно включить.</li>
+          <li>DRM, вход в аккаунт, cookie браузера, PO token и платный доступ не поддерживаются: всё, что требует авторизации, — понятная ошибка.</li>
+        </ul>
+        <p>
+          Подробности и порядок публикации — в документе <code>docs/site-import-legal.md</code> репозитория.
+          Для разработки предусмотрена отдельная dev-сборка.
+        </p>
+      </section>
+      <label class="switch">
+        <input id="site-enabled" type="checkbox" />
+        <span>Включить импорт с YouTube и VK через локальный helper</span>
+      </label>
+      <p class="hint">
+        Включайте, только если понимаете ограничения выше и используете расширение для личного доступа к контенту,
+        права на который у вас есть.
+      </p>
+      <label class="field">
+        <span>Адрес helper'а (только этот компьютер)</span>
+        <input id="companion-url" type="url" inputmode="url" placeholder="http://127.0.0.1:8791" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>Общий секрет helper'а (необязательно)</span>
+        <input id="companion-token" type="password" autocomplete="off" spellcheck="false" placeholder="UVD_COMPANION_TOKEN" />
+      </label>
+      <div class="actions">
+        <button type="button" id="site-save">Сохранить</button>
+        <button type="button" id="site-check" class="secondary">Проверить helper</button>
+      </div>
+      <div id="helper-status" class="helper-status" data-testid="helper-status" hidden></div>
+      <details class="install">
+        <summary>Как установить helper</summary>
+        <ol>
+          <li>Установите <code>yt-dlp</code>: <code>pip install -U yt-dlp</code> (нужен Python 3.9+). Для склейки дорожек — <code>ffmpeg</code> в PATH.</li>
+          <li>В папке проекта соберите helper: <code>npm run build:helper</code>. Появится <code>dist/helper/uvd-companion.mjs</code>.</li>
+          <li>Запустите: <code>node dist/helper/uvd-companion.mjs</code>. Он слушает только <code>127.0.0.1:8791</code>.</li>
+          <li>Нажмите «Проверить helper». Если всё в порядке, увидите версии yt-dlp и ffmpeg.</li>
+        </ol>
+        <p>
+          Helper — обычный процесс Node.js, его можно закрыть в любой момент. Незавершённые файлы лежат во временной папке
+          и удаляются при остановке.
+        </p>
+      </details>
+
       <h2>Локальный журнал</h2>
       <label><input id="logging" type="checkbox" /> Вести локальный журнал до закрытия вкладки</label>
       <p>Журнал выключен по умолчанию и не попадает в диагностический отчёт вместе с подписанными ссылками.</p>

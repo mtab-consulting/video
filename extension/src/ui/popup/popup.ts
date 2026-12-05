@@ -4,6 +4,15 @@ import { compareVisible, describeDownload, formatBytes, formatDuration, formatOr
 import { isWebPageUrl, maskUrl, pathnameOf } from '../../common/url-utils';
 import { playerKeepsBytes } from '../../common/diagnostics';
 import { siteSources } from '../../common/site-sources';
+import {
+  type CompanionError,
+  type CompanionFormat,
+  type QualityChoice,
+  choiceToken,
+  defaultChoice,
+  describeCompanionError,
+  estimateFromFormats,
+} from '../../common/site-import';
 
 let tabId: number | null = null;
 let origin = '';
@@ -168,8 +177,7 @@ function render(session: TabSession | undefined): void {
     listNode.append(paragraph('Источники пока не найдены. Запустите воспроизведение или перезагрузите страницу с мониторингом.'));
   }
   for (const candidate of visible) listNode.append(renderCandidate(candidate, session));
-  archivedNode.replaceChildren();
-  const shownArchived = archived.slice(0, 24);
+  archivedNode.replaceChildren();  const shownArchived = archived.slice(0, 24);
   if (shownArchived.length > 0) {
     archivedNode.append(heading(archived.length > shownArchived.length ? `Прошлая сессия · ${shownArchived.length} из ${archived.length}` : 'Прошлая сессия'));
     for (const candidate of shownArchived) archivedNode.append(renderCandidate(candidate, session));
@@ -206,6 +214,7 @@ function renderDiagnostic(item: DiagnosticItem): HTMLElement {
 }
 
 function renderCandidate(candidate: Candidate, session: TabSession | undefined): HTMLElement {
+  if (candidate.sourceType === 'page') return renderSiteImport(candidate, session);
   const card = document.createElement('article');
   card.className = candidate.archived ? 'card archived' : 'card';
   card.dataset.testid = 'candidate';
@@ -342,8 +351,177 @@ function renderCandidate(candidate: Candidate, session: TabSession | undefined):
   return card;
 }
 
-function variantLine(candidate: Candidate): HTMLElement | null {
-  if (!candidate.variants?.length) return null;
+/* ------------------------------------------------------------------ */
+/* Площадочный импорт: YouTube и VK через локальный helper             */
+/* ------------------------------------------------------------------ */
+
+function renderSiteImport(candidate: Candidate, session: TabSession | undefined): HTMLElement {
+  const card = document.createElement('article');
+  card.className = candidate.archived ? 'card archived site-card' : 'card site-card';
+  card.dataset.testid = 'candidate';
+  card.dataset.pathname = pathnameOf(candidate.importUrl || candidate.url || '');
+  card.dataset.sourceType = 'page';
+  card.dataset.site = candidate.importSite ?? '';
+  card.dataset.origins = (candidate.origins ?? []).join(',');
+  card.dataset.validation = candidate.validation;
+  card.dataset.archived = String(candidate.archived);
+  card.dataset.downloadability = candidate.downloadability;
+  if (candidate.importUrl) card.dataset.importUrl = candidate.importUrl;
+
+  const task = session?.downloads?.find((item) => item.candidateId === candidate.id);
+  if (task?.state) card.dataset.downloadState = task.state;
+  if (task?.savedPath) card.dataset.savedPath = task.savedPath;
+
+  const title = document.createElement('h3');
+  title.textContent = candidate.title || candidate.importUrl || 'Ролик с площадки';
+  card.append(title);
+
+  const meta = document.createElement('p');
+  meta.className = 'meta';
+  const siteLabel = candidate.importSite === 'youtube' ? 'YouTube' : 'VK Видео';
+  meta.textContent = candidate.importUploader
+    ? `${siteLabel} · ${candidate.importUploader} · локальный helper`
+    : `${siteLabel} · локальный helper · yt-dlp`;
+  card.append(meta);
+
+  const facts = document.createElement('p');
+  facts.className = 'facts';
+  facts.append(
+    fact('Длительность', formatDuration(candidate.durationSec) ?? 'нет данных'),
+    fact('Способ', 'локальный helper'),
+  );
+  card.append(facts);
+
+  const link = document.createElement('p');
+  link.className = 'meta';
+  link.textContent = candidate.importUrl ? maskUrl(candidate.importUrl) : '';
+  card.append(link);
+
+  const note = document.createElement('p');
+  note.className = 'meta';
+  note.textContent = 'Расширение само не разбирает страницу YouTube или VK. Ролик скачивает локальный помощник на вашей машине, расширение только показывает прогресс.';
+  card.append(note);
+
+  const choices = candidate.importChoices ?? [];
+  const formats = candidate.importFormats ?? [];
+
+  if (choices.length > 0) {
+    const qualityBox = document.createElement('div');
+    qualityBox.dataset.testid = 'site-quality';
+    qualityBox.className = 'site-quality';
+    qualityBox.append(buildChoices(candidate, choices, formats, task));
+    card.append(qualityBox);
+  } else {
+    const check = document.createElement('button');
+    check.type = 'button';
+    check.dataset.testid = 'site-check';
+    check.textContent = candidate.importChecked ? 'Проверить снова' : 'Проверить helper и качества';
+    check.disabled = busy(task?.state);
+    check.addEventListener('click', () => {
+      check.disabled = true;
+      check.textContent = 'Спрашиваем helper…';
+      void send({ type: 'SITE_IMPORT_PROBE', tabId, candidateId: candidate.id }).then(() => refresh());
+    });
+    card.append(check);
+  }
+
+  if (candidate.importError) paintError(card, candidate.importError);
+
+  if (task && task.state !== 'failed' && task.state !== 'unsupported' && task.state !== 'cancelled') card.append(renderProgress(task));
+  if (task?.error) {
+    const errorNode = document.createElement('p');
+    errorNode.className = 'error';
+    errorNode.dataset.testid = 'candidate-error';
+    errorNode.textContent = `${task.error} ${task.action || ''}`.trim();
+    card.append(errorNode);
+  }
+  if (task && busy(task.state) && task.companionJobId) {
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'secondary';
+    cancel.dataset.testid = 'site-cancel';
+    cancel.textContent = 'Отменить';
+    cancel.addEventListener('click', () => {
+      cancel.disabled = true;
+      void send({ type: 'SITE_IMPORT_CANCEL', tabId, taskId: task.id }).then(() => refresh());
+    });
+    card.append(cancel);
+  }
+  return card;
+}
+
+function buildChoices(
+  candidate: Candidate,
+  choices: QualityChoice[],
+  formats: CompanionFormat[],
+  task: DownloadTask | undefined,
+): HTMLElement {
+  const box = document.createElement('div');
+  const select = document.createElement('select');
+  select.dataset.testid = 'site-quality-select';
+  const preferred = defaultChoice(choices);
+  for (const choice of choices) {
+    const option = document.createElement('option');
+    option.value = choiceToken(choice);
+    const size = estimateFromFormats(formats, choice.kind === 'video' ? choice.maxHeight : undefined);
+    option.textContent = size ? `${choice.label} · ${formatBytes(size)}` : choice.label;
+    if (preferred && choiceToken(preferred) === choiceToken(choice)) option.selected = true;
+    select.append(option);
+  }
+  if (task?.companionChoice) select.value = task.companionChoice;
+  box.append(select);
+
+  const download = document.createElement('button');
+  download.type = 'button';
+  download.dataset.testid = 'site-download';
+  download.textContent = task?.state === 'failed' ? 'Повторить через helper' : 'Скачать через helper';
+  download.disabled = busy(task?.state);
+  download.addEventListener('click', () => {
+    download.disabled = true;
+    download.textContent = 'Передаём задачу helper\'у…';
+    void send<{ ok?: boolean; error?: CompanionError }>({
+      type: 'SITE_IMPORT_START',
+      tabId,
+      candidateId: candidate.id,
+      choice: select.value,
+    }).then(() => refresh());
+  });
+  box.append(download);
+  return box;
+}
+
+function paintError(card: HTMLElement, error: CompanionError): void {
+  clearErrors(card);
+  const view = describeCompanionError(error);
+  const box = document.createElement('div');
+  box.className = 'site-error';
+  box.dataset.testid = 'site-error';
+  box.dataset.code = error.code;
+  const title = document.createElement('strong');
+  title.textContent = view.title;
+  const detail = document.createElement('p');
+  detail.textContent = view.message;
+  const action = document.createElement('p');
+  action.className = 'hint';
+  action.textContent = view.action;
+  box.append(title, detail, action);
+  if (error.detail) {
+    const technical = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Подробнее';
+    const pre = document.createElement('pre');
+    pre.textContent = error.detail;
+    technical.append(summary, pre);
+    box.append(technical);
+  }
+  card.append(box);
+}
+
+function clearErrors(card: HTMLElement): void {
+  for (const node of card.querySelectorAll('[data-testid="site-error"]')) node.remove();
+}
+
+function variantLine(candidate: Candidate): HTMLElement | null {  if (!candidate.variants?.length) return null;
   const line = document.createElement('p');
   line.className = 'meta';
   line.dataset.testid = 'variants';
@@ -565,6 +743,8 @@ function labelFor(candidate: Candidate): string {
       return 'MediaSource';
     case 'blob-file':
       return 'Blob';
+    case 'page':
+      return candidate.importSite === 'youtube' ? 'YouTube' : 'VK Видео';
     default:
       return candidate.sourceType;
   }

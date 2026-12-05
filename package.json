@@ -8,6 +8,7 @@
   },
   "scripts": {
     "build": "tsx scripts/build.ts",
+    "build:helper": "tsx scripts/build-helper.ts",
     "generate:media": "tsx fixtures/generate-media.ts",
     "typecheck": "tsc --noEmit",
     "test:unit": "vitest run",
