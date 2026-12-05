@@ -11,3 +11,4 @@ fixtures/media/*.m3u8
 fixtures/media/*.m4s
 fixtures/media/*.vtt
 fixtures/media/*.mpd
+fixtures/.media-cache/

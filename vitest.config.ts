@@ -11,5 +11,7 @@ export default defineConfig({
     environment: 'node',
     include: ['tests/unit/**/*.test.ts', 'tests/integration/**/*.test.ts'],
     testTimeout: 20_000,
+    // Медиафикстуры в .gitignore: без этого шага чистый клон падал на 404.
+    globalSetup: ['tests/vitest.media-setup.ts'],
   },
 });

@@ -13,6 +13,10 @@ npm run generate:media
 npm run build
 ```
 
+`npm run generate:media` идемпотентен: при готовом кеше в `fixtures/.media-cache`
+ffmpeg не запускается. `--force` пересобирает заново. Тесты делают это сами
+через `globalSetup`, так что отдельный запуск нужен только для ручной сборки.
+
 Появятся три сборки:
 
 - `dist/chrome` — Manifest V3, service worker
@@ -65,6 +69,11 @@ npm test
 Команда генерирует короткие ролики, собирает расширение и helper, выполняет проверку типов, модульные тесты, сценарии T01–T26 в Chromium, сценарии площадочного импорта и lint Firefox-сборки через web-ext.
 
 Локальные страницы поднимает `fixtures/server.ts`. Тесты helper'а подставляют фейковый `yt-dlp` и не ходят в сеть.
+
+Медиафикстуры лежат в `.gitignore` и готовятся `fixtures/media-cache.ts` через
+`globalSetup` в `vitest.config.ts` и `playwright.config.ts`: `vitest run` и
+`npx playwright test` работают на чистом клоне сами по себе, без предварительного
+`npm run generate:media`.
 
 ## Запись потоков
 
