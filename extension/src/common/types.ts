@@ -138,6 +138,8 @@ export type DiagnosticItem = {
 export type DownloadPhase =
   | 'discovered'
   | 'validating'
+  /** Задача принята, но ждёт свободного места в очереди загрузок. */
+  | 'queued'
   | 'ready'
   | 'downloading'
   | 'assembling'
@@ -168,6 +170,11 @@ export type DownloadTask = {
   expectedBytes?: number;
   error?: string;
   action?: string;
+  /**
+   * Замечание к уже сохранённому файлу: он целый, но что-то пошло иначе.
+   * Не ошибка и не повод считать загрузку неудачной.
+   */
+  warning?: string;
   browserDownloadId?: number;
   segmentDone?: number;
   segmentTotal?: number;

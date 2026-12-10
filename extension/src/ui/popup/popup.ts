@@ -312,6 +312,16 @@ function renderCandidate(candidate: Candidate, session: TabSession | undefined):
     error.textContent = problem;
     card.append(error);
   }
+  if (task?.warning && task.state !== 'failed' && task.state !== 'unsupported' && task.state !== 'cancelled') {
+    // Предупреждение — не ошибка: файл скачан целиком. Поэтому отдельный
+    // жёлтый блок, а не `candidate-error`.
+    card.dataset.warning = task.warning;
+    const note = document.createElement('p');
+    note.className = 'warning';
+    note.dataset.testid = 'candidate-warning';
+    note.textContent = task.warning;
+    card.append(note);
+  }
   if (task && task.state !== 'failed' && task.state !== 'unsupported' && task.state !== 'cancelled') card.append(renderProgress(task));
 
   if (candidate.sourceType === 'media-source' || (playerKeepsBytes(session?.pageUrl ?? '') && (candidate.url || '').startsWith('blob:'))) {
@@ -335,7 +345,7 @@ function renderCandidate(candidate: Candidate, session: TabSession | undefined):
       void send({ type: 'DOWNLOAD_DIRECT', tabId, candidateId: candidate.id }).then(() => refresh());
     });
     card.append(button);
-    if (task && (task.state === 'downloading' || task.state === 'validating' || task.state === 'retrying')) {
+    if (task && (task.state === 'downloading' || task.state === 'queued' || task.state === 'validating' || task.state === 'retrying')) {
       card.append(cancelButton(task));
     }
   }
@@ -679,10 +689,11 @@ function variantChoice(candidate: Candidate): HTMLSelectElement | null {
 }
 
 function busy(state: DownloadTask['state'] | undefined): boolean {
-  return state === 'downloading' || state === 'validating' || state === 'verifying' || state === 'paused' || state === 'retrying' || state === 'assembling';
+  return state === 'downloading' || state === 'queued' || state === 'validating' || state === 'verifying' || state === 'paused' || state === 'retrying' || state === 'assembling';
 }
 
 function downloadButtonLabel(state: DownloadTask['state'] | undefined): string {
+  if (state === 'queued') return 'В очереди…';
   if (state === 'validating') return 'Проверяем…';
   if (state === 'downloading' || state === 'verifying' || state === 'retrying') return 'Скачивается…';
   if (state === 'paused') return 'На паузе';

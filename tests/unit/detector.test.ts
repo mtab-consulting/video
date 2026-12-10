@@ -325,6 +325,19 @@ describe('размер, длительность и порядок', () => {
     expect(describeDownload({ state: 'validating' }).percent).toBeNull();
     expect(describeDownload({ state: 'downloading', bytesReceived: 2048 }).detail).toContain('2 КБ');
   });
+
+  it('стадию очереди показывает своим статусом, а не «Проверяем источник»', () => {
+    // Дефект: текст «В очереди…» писался в action, а состояние оставалось
+    // validating, и карточка подменяла очередь проверкой источника.
+    const queued = describeDownload({ state: 'queued' });
+    expect(queued.title).toBe('В очереди');
+    expect(queued.title).not.toBe('Проверяем источник');
+    expect(queued.percent).toBeNull();
+    expect(queued.detail).toContain('в настройках');
+
+    const withLimit = describeDownload({ state: 'queued', action: 'Одновременно качается не больше 1 файла.' });
+    expect(withLimit.detail).toBe('Одновременно качается не больше 1 файла.');
+  });
 });
 
 function batch(url: string) {

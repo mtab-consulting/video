@@ -207,6 +207,17 @@ select {
   color: #9f1239;
 }
 
+.warning {
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fcd9a0;
+  border-radius: 8px;
+  padding: 6px 8px;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .ok {
   color: #166534;
 }

@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>Прямой файл без Range</title>
+  </head>
+  <body>
+    <!-- Сервер честно отдаёт файл целиком одним соединением (ranges=0):
+         расширение должно показать это предупреждением, а не ошибкой.
+         Темп ограничен, чтобы offscreen-документ успел подняться. -->
+    <video id="main" src="/slow/file?size=262144&rate=65536&latency=10&ranges=0" preload="none" title="Файл без Range"></video>
+  </body>
+</html>

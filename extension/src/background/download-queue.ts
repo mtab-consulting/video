@@ -14,12 +14,15 @@ export type QueueJob<T> = {
   run: () => Promise<T>;
   /** Вызывается, если задачу сняли до запуска. */
   onDropped?: () => void;
+  /** Вызывается, когда задача действительно вышла из очереди и начала работу. */
+  onStart?: () => void;
 };
 
 type Entry = {
   key: string;
   run: () => Promise<unknown>;
   onDropped?: () => void;
+  onStart?: () => void;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
 };
@@ -40,6 +43,11 @@ export class DownloadQueue {
     return this.pending.length;
   }
 
+  /** Есть ли свободное место прямо сейчас: задача запустится без ожидания. */
+  get canStartNow(): boolean {
+    return this.running.size < this.limit;
+  }
+
   setLimit(limit: number): void {
     this.limit = Math.max(1, Math.round(limit));
     this.pump();
@@ -51,6 +59,7 @@ export class DownloadQueue {
         key: job.key,
         run: job.run as () => Promise<unknown>,
         onDropped: job.onDropped,
+        onStart: job.onStart,
         resolve: resolve as (value: unknown) => void,
         reject,
       });
@@ -78,6 +87,9 @@ export class DownloadQueue {
       const entry = this.pending.shift();
       if (!entry) return;
       this.running.set(entry.key, entry);
+      // Задача вышла из очереди: до этого момента карточка должна показывать
+      // очередь, после — уже реальную стадию загрузки.
+      entry.onStart?.();
       void Promise.resolve()
         .then(entry.run)
         .then(entry.resolve, entry.reject)
