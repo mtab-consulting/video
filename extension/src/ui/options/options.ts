@@ -1,6 +1,13 @@
 import browser from 'webextension-polyfill';
 import { hasCompanionPermission, normalizeCompanionUrl } from '../../common/settings';
 import { describeCompanionError, type CompanionError, type CompanionHealth } from '../../common/site-import';
+import {
+  DOWNLOAD_LIMITS,
+  downloadTuningHint,
+  normalizeConnections,
+  normalizeFilesAtOnce,
+  type DownloadSettings,
+} from '../../common/download-settings';
 
 const list = document.querySelector<HTMLUListElement>('#origins')!;
 const logging = document.querySelector<HTMLInputElement>('#logging')!;
@@ -9,6 +16,10 @@ const siteEnabled = document.querySelector<HTMLInputElement>('#site-enabled')!;
 const companionUrl = document.querySelector<HTMLInputElement>('#companion-url')!;
 const companionToken = document.querySelector<HTMLInputElement>('#companion-token')!;
 const helperStatus = document.querySelector<HTMLElement>('#helper-status')!;
+const connectionsPerFile = document.querySelector<HTMLInputElement>('#connections-per-file')!;
+const filesAtOnce = document.querySelector<HTMLInputElement>('#files-at-once')!;
+const downloadHint = document.querySelector<HTMLElement>('#download-hint')!;
+const downloadMessage = document.querySelector<HTMLElement>('#download-message')!;
 
 logging.addEventListener('change', () => {
   void browser.runtime.sendMessage({ type: 'SET_LOGGING', enabled: logging.checked });
@@ -33,6 +44,20 @@ document.querySelector('#site-check')?.addEventListener('click', () => {
   void checkHelper();
 });
 
+document.querySelector('#download-save')?.addEventListener('click', () => {
+  void saveDownloadSettings();
+});
+
+connectionsPerFile.addEventListener('input', () => {
+  connectionsPerFile.setCustomValidity('');
+  paintDownloadHint();
+});
+
+filesAtOnce.addEventListener('input', () => {
+  filesAtOnce.setCustomValidity('');
+  paintDownloadHint();
+});
+
 void load();
 
 async function load(): Promise<void> {
@@ -40,11 +65,15 @@ async function load(): Promise<void> {
     loggingEnabled?: boolean;
     origins?: string[];
     siteImport?: { enabled?: boolean; companionUrl?: string; companionToken?: string };
+    download?: Partial<DownloadSettings>;
   };
   logging.checked = settings.loggingEnabled === true;
   siteEnabled.checked = settings.siteImport?.enabled === true;
   companionUrl.value = settings.siteImport?.companionUrl ?? 'http://127.0.0.1:8791';
   companionToken.value = settings.siteImport?.companionToken ?? '';
+  connectionsPerFile.value = String(normalizeConnections(settings.download?.connectionsPerFile));
+  filesAtOnce.value = String(normalizeFilesAtOnce(settings.download?.filesAtOnce));
+  paintDownloadHint();
   list.replaceChildren();
   const origins = (settings.origins ?? []).filter((origin) => !/^https?:\/\/(127\.0\.0\.1|localhost)\//.test(origin));
   if (origins.length === 0) {
@@ -126,4 +155,45 @@ function renderStatus(text: string, state: 'ready' | 'broken'): void {
   helperStatus.replaceChildren();
   helperStatus.dataset.state = state;
   helperStatus.append(document.createTextNode(text));
+}
+
+/** Проверяет поля и обновляет подсказку: значения вне диапазона не уходят в storage. */
+async function saveDownloadSettings(): Promise<void> {
+  const connections = Number(connectionsPerFile.value);
+  const files = Number(filesAtOnce.value);
+  if (!Number.isFinite(connections) || connections < DOWNLOAD_LIMITS.connectionsMin || connections > DOWNLOAD_LIMITS.connectionsMax) {
+    connectionsPerFile.setCustomValidity(`От 1 до ${DOWNLOAD_LIMITS.connectionsMax} соединений.`);
+    connectionsPerFile.reportValidity();
+    downloadMessage.textContent = 'Соединений на файл: целое число от 1 до 16.';
+    return;
+  }
+  if (!Number.isFinite(files) || files < DOWNLOAD_LIMITS.filesMin || files > DOWNLOAD_LIMITS.filesMax) {
+    filesAtOnce.setCustomValidity(`От 1 до ${DOWNLOAD_LIMITS.filesMax} файлов.`);
+    filesAtOnce.reportValidity();
+    downloadMessage.textContent = 'Файлов одновременно: целое число от 1 до 4.';
+    return;
+  }
+  connectionsPerFile.setCustomValidity('');
+  filesAtOnce.setCustomValidity('');
+  const response = (await browser.runtime.sendMessage({
+    type: 'SET_DOWNLOAD_SETTINGS',
+    connectionsPerFile: connections,
+    filesAtOnce: files,
+  })) as { ok?: boolean; download?: DownloadSettings };
+  if (response.ok !== true || !response.download) {
+    downloadMessage.textContent = 'Не удалось сохранить настройки. Попробуйте ещё раз.';
+    return;
+  }
+  connectionsPerFile.value = String(response.download.connectionsPerFile);
+  filesAtOnce.value = String(response.download.filesAtOnce);
+  paintDownloadHint();
+  downloadMessage.textContent = 'Сохранено. Новые загрузки пойдут с этими значениями.';
+}
+
+function paintDownloadHint(): void {
+  const settings: DownloadSettings = {
+    connectionsPerFile: normalizeConnections(connectionsPerFile.value || undefined),
+    filesAtOnce: normalizeFilesAtOnce(filesAtOnce.value || undefined),
+  };
+  downloadHint.textContent = downloadTuningHint(settings);
 }

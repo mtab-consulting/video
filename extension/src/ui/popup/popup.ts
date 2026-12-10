@@ -335,6 +335,9 @@ function renderCandidate(candidate: Candidate, session: TabSession | undefined):
       void send({ type: 'DOWNLOAD_DIRECT', tabId, candidateId: candidate.id }).then(() => refresh());
     });
     card.append(button);
+    if (task && (task.state === 'downloading' || task.state === 'validating' || task.state === 'retrying')) {
+      card.append(cancelButton(task));
+    }
   }
 
   if (canAssemble(candidate)) {
@@ -645,6 +648,20 @@ function renderProgress(task: DownloadTask): HTMLElement {
   detail.textContent = view.detail;
   box.append(title, track, detail);
   return box;
+}
+
+/** Кнопка отмены для идущей загрузки: прерывает запросы, а не ждёт таймаута. */
+function cancelButton(task: DownloadTask): HTMLElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary';
+  button.dataset.testid = 'cancel-download';
+  button.textContent = 'Отменить';
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    void send({ type: 'CANCEL_DOWNLOAD', tabId, taskId: task.id }).then(() => refresh());
+  });
+  return button;
 }
 
 function variantChoice(candidate: Candidate): HTMLSelectElement | null {

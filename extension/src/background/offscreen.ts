@@ -8,6 +8,8 @@ import { failureFromDomError, type RecordingFailure } from '../common/recording'
 const releases = new Map<string, () => Promise<void>>();
 const recordings = new Map<string, AbortController>();
 const captures = new Map<string, CaptureHandle>();
+/** Отмена отдельных загрузок/сборок по идентификатору задачи. */
+const stops = new Map<string, AbortController>();
 
 browser.runtime.onMessage.addListener(((message, _sender, sendResponse) => {
   if (!isRecord(message)) return undefined;
@@ -47,10 +49,19 @@ browser.runtime.onMessage.addListener(((message, _sender, sendResponse) => {
     sendResponse({ ok: true });
     return undefined;
   }
+  if (message.type === 'OFFSCREEN_CANCEL') {
+    const taskId = typeof message.taskId === 'string' ? message.taskId : '';
+    stops.get(taskId)?.abort();
+    stops.delete(taskId);
+    sendResponse({ ok: true });
+    return undefined;
+  }
   if (message.type === 'OFFSCREEN_ASSEMBLE') {
+    const taskId = typeof message.taskId === 'string' ? message.taskId : '';
     void assembleFile(message)
       .then((result) => sendResponse(result))
-      .catch((error: unknown) => sendResponse(failure(error)));
+      .catch((error: unknown) => sendResponse(failure(error)))
+      .finally(() => stops.delete(taskId));
     return true;
   }
   if (message.type === 'OFFSCREEN_CAPTURE_START') {
@@ -156,11 +167,15 @@ async function assembleFile(message: Record<string, unknown>): Promise<Record<st
   const job = readJob(message);
   if (!job.url) return { ok: false, error: 'Нет адреса плейлиста.', action: 'Повторите сканирование.', code: 'http' };
   const disk = await tryDisk();
+  const controller = new AbortController();
+  if (job.taskId) stops.set(job.taskId, controller);
   try {
     const file = await assembleHls(job.url, {
       variantUrl: job.variantUrl,
       referrer: job.referrer,
       sink: disk?.sink,
+      segmentConcurrency: typeof message.segmentConcurrency === 'number' ? message.segmentConcurrency : undefined,
+      signal: controller.signal,
       onProgress: (progress) => reportSegments(job, progress.doneSegments, progress.totalSegments),
     });
     return await publish(disk, file, job.filename);
@@ -304,19 +319,29 @@ async function saveFile(message: Record<string, unknown>): Promise<Record<string
   const mime = typeof message.mime === 'string' ? message.mime : undefined;
   const expectedBytes = typeof message.expectedBytes === 'number' ? message.expectedBytes : undefined;
   const referrer = typeof message.referrer === 'string' ? message.referrer : undefined;
+  const connections = typeof message.connections === 'number' ? message.connections : undefined;
   if (!url) return { ok: false, error: 'Нет адреса файла.', action: 'Повторите сканирование.', code: 'http' };
 
   let progressAt = 0;
-  const file = await readWholeFile(url, {
-    expectedBytes,
-    referrer,
-    onProgress: (received, total) => {
-      const now = Date.now();
-      if (received !== total && now - progressAt < 400) return;
-      progressAt = now;
-      void browser.runtime.sendMessage({ type: 'DOWNLOAD_PROGRESS', tabId, taskId, received, total }).catch(() => undefined);
-    },
-  });
+  const controller = new AbortController();
+  if (taskId) stops.set(taskId, controller);
+  let file: Awaited<ReturnType<typeof readWholeFile>>;
+  try {
+    file = await readWholeFile(url, {
+      expectedBytes,
+      referrer,
+      connections,
+      signal: controller.signal,
+      onProgress: (received, total) => {
+        const now = Date.now();
+        if (received !== total && now - progressAt < 400) return;
+        progressAt = now;
+        void browser.runtime.sendMessage({ type: 'DOWNLOAD_PROGRESS', tabId, taskId, received, total }).catch(() => undefined);
+      },
+    });
+  } finally {
+    stops.delete(taskId);
+  }
 
   return {
     ok: true,

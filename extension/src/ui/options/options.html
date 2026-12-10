@@ -74,6 +74,26 @@
         </p>
       </details>
 
+      <h2>Скорость загрузки</h2>
+      <p>
+        Файл качается несколькими соединениями по диапазонам, а сегменты HLS — параллельно.
+        Значения ниже задают пределы: сколько соединений открывать на один файл и сколько файлов качать одновременно.
+        Больше — не всегда быстрее: сервер и канал всё равно ограничивают скорость, а лишние запросы могут привести к отказам.
+      </p>
+      <label class="field">
+        <span>Соединений на один файл (1–16)</span>
+        <input id="connections-per-file" type="number" min="1" max="16" step="1" inputmode="numeric" />
+      </label>
+      <label class="field">
+        <span>Файлов одновременно (1–4)</span>
+        <input id="files-at-once" type="number" min="1" max="4" step="1" inputmode="numeric" />
+      </label>
+      <p class="hint" id="download-hint"></p>
+      <div class="actions">
+        <button type="button" id="download-save">Сохранить скорость</button>
+      </div>
+      <p id="download-message"></p>
+
       <h2>Локальный журнал</h2>
       <label><input id="logging" type="checkbox" /> Вести локальный журнал до закрытия вкладки</label>
       <p>Журнал выключен по умолчанию и не попадает в диагностический отчёт вместе с подписанными ссылками.</p>

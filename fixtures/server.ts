@@ -2,6 +2,7 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { handleSlow, isSlowRoute } from './slow-source';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 let liveSequence = 20;
@@ -70,6 +71,10 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
   }
   if (url.pathname === '/health') {
     respondText(req, res, 200, 'ok', 'text/plain; charset=utf-8');
+    return;
+  }
+  if (isSlowRoute(url.pathname)) {
+    handleSlow(req, res, url);
     return;
   }
   if (url.pathname === '/media/protected.mp4') {

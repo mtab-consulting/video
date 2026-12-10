@@ -1,6 +1,7 @@
 import type { DiagnosticCode, DrmState, ValidationState } from '../common/types';
 import { isExpiredUrl } from '../common/url-utils';
 import { contentLengthOf, readPrefix, sniffMedia } from './media-sniff';
+import { credentialsFor } from '../background/http';
 
 export type ProbeResult = {
   ok: boolean;
@@ -18,6 +19,15 @@ const PROBE_HEAD_MS = 8_000;
 const PROBE_BODY_MS = 2_000;
 const SMALL_BODY = 64 * 1024;
 
+/**
+ * Проверка источника.
+ *
+ * Проверка намеренно дешёвая: один запрос диапазона `bytes=0-31`. Тело, если
+ * сервер прислал его целиком (игнорируя `Range`), обрывается сразу после
+ * первых байт, поэтому «проверка» не превращается в скачивание ролика. Кеш
+ * браузера не отключается: следующие 32 байта при реальной загрузке возьмутся
+ * из кеша, а не из сети.
+ */
 export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, now = Date.now(), referrer = ''): Promise<ProbeResult> {
   if (url.startsWith('blob:') || url.startsWith('data:')) {
     return {
@@ -45,9 +55,8 @@ export async function probeMedia(url: string, fetchImpl: typeof fetch = fetch, n
     response = await fetchImpl(url, {
       method: 'GET',
       headers: { Range: 'bytes=0-31' },
-      credentials: 'include',
+      credentials: credentialsFor(url, referrer),
       redirect: 'follow',
-      cache: 'no-store',
       signal: controller.signal,
       referrer: referrer || undefined,
     });

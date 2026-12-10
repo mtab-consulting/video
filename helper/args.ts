@@ -38,7 +38,25 @@ export type DownloadArgsOptions = {
   ffmpegPath?: string;
   /** Файл, куда yt-dlp после скачивания запишет заголовок (для имени файла). */
   titleFile?: string;
+  /**
+   * Сколько фрагментов тянуть одновременно (`-N`).
+   *
+   * yt-dlp по умолчанию качает фрагменты HLS/DASH по одному, и на канале с
+   * задержкой это упирается в RTT на каждый фрагмент. У самого yt-dlp это
+   * отдельный флаг именно потому, что «параллельно всегда» тоже неверно:
+   * серверы с лимитом на соединение начинают отвечать 429.
+   */
+  concurrentFragments?: number;
 };
+
+export const DEFAULT_CONCURRENT_FRAGMENTS = 4;
+export const MAX_CONCURRENT_FRAGMENTS = 16;
+
+/** Число одновременных фрагментов yt-dlp в допустимых пределах. */
+export function normalizeFragments(value: number | undefined): number {
+  if (value == null || !Number.isFinite(value)) return DEFAULT_CONCURRENT_FRAGMENTS;
+  return Math.max(1, Math.min(MAX_CONCURRENT_FRAGMENTS, Math.round(value)));
+}
 
 /** Аргументы yt-dlp для скачивания с построчным прогрессом. */
 export function downloadArgs(options: DownloadArgsOptions): string[] {
@@ -51,6 +69,8 @@ export function downloadArgs(options: DownloadArgsOptions): string[] {
     '--no-mtime',
     '--socket-timeout', '30',
     '--retries', '3',
+    '--fragment-retries', '3',
+    '--concurrent-fragments', String(normalizeFragments(options.concurrentFragments)),
     '--progress-template', 'download:UVD_PROGRESS %(progress.status)s %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s',
     '--progress-template', 'postprocess:UVD_POST %(progress.status)s',
     '-o', outputTemplate,
