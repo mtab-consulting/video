@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>Два прямых файла</title>
+  </head>
+  <body>
+    <!-- Медленный источник держит единственное место в очереди, пока идёт
+         загрузка второго файла: он нужен, чтобы увидеть стадию «В очереди». -->
+    <video id="slow" src="/slow/file?size=524288&rate=65536&latency=50&ranges=0&name=slow.mp4" preload="none" title="Медленный ролик"></video>
+    <video id="fast" src="/media/sample.mp4" preload="none" title="Образец MP4"></video>
+  </body>
+</html>

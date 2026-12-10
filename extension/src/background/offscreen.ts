@@ -4,6 +4,7 @@ import { canStreamToDisk, openDiskStream, type DiskStream } from './stream-store
 import { readWholeFile, WholeFileError } from './whole-file';
 import { startCapture, type CaptureHandle } from './capture';
 import { failureFromDomError, type RecordingFailure } from '../common/recording';
+import { wholeFileSaveResult } from '../common/download-status';
 
 const releases = new Map<string, () => Promise<void>>();
 const recordings = new Map<string, AbortController>();
@@ -343,13 +344,15 @@ async function saveFile(message: Record<string, unknown>): Promise<Record<string
     stops.delete(taskId);
   }
 
-  return {
-    ok: true,
+  // `ranged` едет вместе с файлом: service worker не видит отчёт загрузки,
+  // которая шла здесь, и иначе не узнает про откат на одно соединение.
+  return wholeFileSaveResult({
     objectUrl: rememberBytes(file.bytes, mime || 'application/octet-stream'),
     filename,
     size: file.bytes.byteLength,
     total: file.total,
-  };
+    ranged: file.report.ranged,
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

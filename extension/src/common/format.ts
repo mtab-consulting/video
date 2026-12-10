@@ -103,6 +103,13 @@ export function describeDownload(task: {
       percent,
     };
   }
+  if (task.state === 'queued') {
+    return {
+      title: 'В очереди',
+      detail: task.action || 'Ждёт свободного места: одновременно качается не больше файлов, чем задано в настройках. Начнём автоматически.',
+      percent: null,
+    };
+  }
   if (task.state === 'validating') {
     return { title: 'Проверяем источник', detail: 'Сверяем заголовки ответа. Целый файл на этом шаге не скачивается.', percent: null };
   }

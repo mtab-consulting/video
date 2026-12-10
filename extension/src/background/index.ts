@@ -33,6 +33,7 @@ import { isShortFile, readWholeFile, WholeFileError, type ReadWholeFileReport } 
 import { DownloadQueue, QueueDropped } from './download-queue';
 import { readDownloadSettings, writeDownloadSettings } from './download-settings-store';
 import type { DownloadSettings } from '../common/download-settings';
+import { applySaveStatus } from '../common/download-status';
 import {
   createTape,
   isTapeActive,
@@ -918,8 +919,14 @@ async function downloadDirect(tabId: number, candidateId: string): Promise<Downl
     updatedAt: Date.now(),
   });
   if (!candidate?.url) return rememberTask(tabId, failed('Источник больше не найден. Повторите сканирование.', 'Нажмите «Сканировать».'));
-  const running = session.downloads.find((item) => item.candidateId === candidateId && (item.state === 'validating' || item.state === 'downloading' || item.state === 'verifying' || item.state === 'retrying' || item.state === 'assembling'));
-  if (running && (running.state !== 'validating' || Date.now() - running.updatedAt < 12_000)) return running;
+  const running = session.downloads.find((item) => item.candidateId === candidateId && (item.state === 'queued' || item.state === 'validating' || item.state === 'downloading' || item.state === 'verifying' || item.state === 'retrying' || item.state === 'assembling'));
+  if (running) {
+    // `queued` и `validating` переживают только живой фон: после перезапуска
+    // service worker очередь пуста, и старая запись не должна блокировать
+    // повторное нажатие «Скачать».
+    const stale = (running.state === 'queued' || running.state === 'validating') && Date.now() - running.updatedAt >= 12_000;
+    if (!stale) return running;
+  }
   if (candidate.drm === 'confirmed' || candidate.drm === 'suspected') {
     return rememberTask(tabId, failed('Поток помечен как DRM. Прямая загрузка не предлагается.', 'Расширение не обходит защиту и не запрашивает ключи.', 'unsupported'));
   }
@@ -947,9 +954,13 @@ async function downloadDirect(tabId: number, candidateId: string): Promise<Downl
 
   const settings = await readDownloadSettings();
   downloadQueue.setLimit(settings.filesAtOnce);
-  if (downloadQueue.active + downloadQueue.waiting > 0) {
+  // Стадию очереди видно в карточке отдельным состоянием, а не только по
+  // счётчику «Ещё загрузок»: до этого задача писала «В очереди…» в action,
+  // оставаясь в `validating`, и карточка показывала «Проверяем источник».
+  if (!downloadQueue.canStartNow) {
     await updateDownload(tabId, task.id, (currentTask) => {
-      currentTask.action = 'В очереди: одновременно качается не больше файлов, чем задано в настройках.';
+      currentTask.state = 'queued';
+      currentTask.action = queueAction(settings.filesAtOnce);
       currentTask.updatedAt = Date.now();
     });
   }
@@ -959,6 +970,12 @@ async function downloadDirect(tabId: number, candidateId: string): Promise<Downl
   // Прогресс и результат приходят через storage.session и DOWNLOAD_PROGRESS.
   void runDirectInQueue(tabId, candidateId, task.id, candidate, settings);
   return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+}
+
+/** Подпись ожидания в очереди: предел берётся из настроек, а не из константы. */
+function queueAction(filesAtOnce: number): string {
+  const limit = filesAtOnce === 1 ? '1 файла' : `${filesAtOnce} файлов`;
+  return `Одновременно качается не больше ${limit} — это предел из настроек. Начнём автоматически, как только освободится место.`;
 }
 
 async function runDirectInQueue(
@@ -972,6 +989,14 @@ async function runDirectInQueue(
     await downloadQueue.run({
       key: taskId,
       run: () => directJob(tabId, candidateId, taskId, candidate, settings),
+      onStart: () => {
+        void updateDownload(tabId, taskId, (currentTask) => {
+          if (currentTask.state !== 'queued') return;
+          currentTask.state = 'validating';
+          currentTask.action = undefined;
+          currentTask.updatedAt = Date.now();
+        });
+      },
       onDropped: () => {
         void updateDownload(tabId, taskId, (currentTask) => {
           currentTask.state = 'cancelled';
@@ -1006,6 +1031,8 @@ async function directJob(tabId: number, candidateId: string, taskId: string, can
   await updateDownload(tabId, taskId, (currentTask) => {
     currentTask.state = 'downloading';
     currentTask.error = undefined;
+    // Новый проход — новое замечание: старое относится к прошлому ответу сервера.
+    delete currentTask.warning;
     currentTask.action = expected
       ? `Качаем несколькими соединениями (до ${settings.connectionsPerFile}).`
       : 'Качаем файл. Число соединений подбирается по ответу сервера.';
@@ -1065,9 +1092,11 @@ async function directJob(tabId: number, candidateId: string, taskId: string, can
       currentTask.filename = filename;
       currentTask.totalBytes = file.total;
       currentTask.expectedBytes = file.total;
-      currentTask.action = report && !report.ranged
-        ? 'Сервер не поддерживает докачку по Range: файл скачан одним соединением.'
-        : undefined;
+      // Подсказка про соединения к готовому файлу больше не относится.
+      currentTask.action = undefined;
+      // Откат на одно соединение — не ошибка: файл целый. Поэтому текст идёт
+      // в `warning`, тем же текстом, что и на offscreen-пути.
+      applySaveStatus(currentTask, { ok: true, ranged: report?.ranged });
       currentTask.updatedAt = Date.now();
     });
     await saveBlob(tabId, taskId, file.bytes, filename, mime);
@@ -1108,6 +1137,11 @@ async function saveDirectThroughOffscreen(input: {
     currentTask.browserDownloadId = downloadId;
     currentTask.expectedBytes = result.total ?? result.size ?? input.expectedBytes;
     currentTask.bytesReceived = result.size;
+    // Подсказка про соединения относилась к процессу, а не к готовому файлу.
+    currentTask.action = undefined;
+    // Предупреждение приходит из offscreen-ответа: session storage там нет,
+    // поэтому без этого переноса причина отката на одно соединение терялась.
+    applySaveStatus(currentTask, result);
     if (item) applyDownloadSnapshot(currentTask, item);
     else currentTask.state = 'completed';
     currentTask.updatedAt = Date.now();
@@ -1711,6 +1745,10 @@ type OffscreenResult = {
   filename?: string;
   size?: number;
   total?: number;
+  /** `false` — сервер отдал файл целиком одним соединением. */
+  ranged?: boolean;
+  /** Замечание к целому файлу: не ошибка, а причина другого пути. */
+  warning?: string;
 };
 
 async function saveThroughOffscreen(input: {

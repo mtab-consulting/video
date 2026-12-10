@@ -104,6 +104,31 @@ describe('очередь загрузок', () => {
     for (const release of releases) release();
     await Promise.all(jobs);
   });
+
+  it('сообщает, когда задача действительно вышла из очереди', async () => {
+    const queue = new DownloadQueue(1);
+    const started: string[] = [];
+    const releases: Array<() => void> = [];
+    const first = queue.run({
+      key: 'a',
+      run: () => new Promise<void>((resolve) => releases.push(resolve)),
+      onStart: () => started.push('a'),
+    });
+    const second = queue.run({
+      key: 'b',
+      run: () => new Promise<void>((resolve) => releases.push(resolve)),
+      onStart: () => started.push('b'),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // Задача в очереди ещё не стартовала: карточка должна показывать очередь.
+    expect(started).toEqual(['a']);
+    expect(queue.canStartNow).toBe(false);
+    releases[0]?.();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(started).toEqual(['a', 'b']);
+    releases[1]?.();
+    await Promise.all([first, second]);
+  });
 });
 
 describe('адаптивная конкурентность', () => {
