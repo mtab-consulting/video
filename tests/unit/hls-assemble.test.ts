@@ -222,6 +222,111 @@ seg-${start + 1}.ts
     await expect(run).rejects.toBeInstanceOf(WholeFileError);
     expect(calls.some((url) => url.includes('keys.test'))).toBe(false);
   });
+
+  it('качает сегменты параллельно, но пишет их строго по порядку', async () => {
+    const playlist = '#EXTM3U\n' + Array.from({ length: 8 }, (_, index) => `#EXTINF:1,\nseg-${index}.ts`).join('\n') + '\n#EXT-X-ENDLIST\n';
+    const written: number[] = [];
+    const inFlight = { now: 0, peak: 0 };
+    let releaseOrdered: () => void = () => undefined;
+    const lastGate = new Promise<void>((resolve) => {
+      releaseOrdered = resolve;
+    });
+    const pending = assembleHls('https://cdn.test/parallel.m3u8', {
+      segmentConcurrency: 4,
+      sink: { write: async (chunk) => { written.push(chunk[0]!); } },
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('parallel.m3u8')) return text(playlist);
+        const index = Number(/seg-(\d+)\.ts$/.exec(url)?.[1]);
+        inFlight.now += 1;
+        inFlight.peak = Math.max(inFlight.peak, inFlight.now);
+        if (index === 0) await lastGate;
+        else await new Promise((resolve) => setTimeout(resolve, 20 - index * 2));
+        inFlight.now -= 1;
+        return bytes([index]);
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Первый сегмент медленный, остальные уже успели скачаться: запись ещё не началась.
+    expect(written.length).toBe(0);
+    expect(inFlight.peak).toBeGreaterThan(1);
+    releaseOrdered();
+    const file = await pending;
+    expect(written).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(file.size).toBe(8);
+    expect(file.peakConcurrency).toBeGreaterThan(1);
+  });
+
+  it('не превышает заданный предел одновременных сегментов', async () => {
+    const playlist = '#EXTM3U\n' + Array.from({ length: 10 }, (_, index) => `#EXTINF:1,\nseg-${index}.ts`).join('\n') + '\n#EXT-X-ENDLIST\n';
+    const inFlight = { now: 0, peak: 0 };
+    await assembleHls('https://cdn.test/limit.m3u8', {
+      segmentConcurrency: 3,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('limit.m3u8')) return text(playlist);
+        inFlight.now += 1;
+        inFlight.peak = Math.max(inFlight.peak, inFlight.now);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight.now -= 1;
+        return bytes([1]);
+      },
+    });
+    expect(inFlight.peak).toBeLessThanOrEqual(3);
+    expect(inFlight.peak).toBeGreaterThan(1);
+  });
+
+  it('качает init-сегмент fMP4 один раз на всю сборку', async () => {
+    let initRequests = 0;
+    const file = await assembleHls('https://cdn.test/fmp4.m3u8', {
+      segmentConcurrency: 4,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('fmp4.m3u8')) {
+          return text(`#EXTM3U
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:1,
+a.m4s
+#EXTINF:1,
+b.m4s
+#EXTINF:1,
+c.m4s
+#EXT-X-ENDLIST
+`);
+        }
+        if (url.endsWith('init.mp4')) {
+          initRequests += 1;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return bytes([9]);
+        }
+        return bytes([1]);
+      },
+    });
+    expect(initRequests).toBe(1);
+    expect([...file.bytes]).toEqual([9, 1, 1, 1]);
+  });
+
+  it('отмена сборки прерывает загрузку и возвращает ошибку отмены', async () => {
+    const controller = new AbortController();
+    const playlist = '#EXTM3U\n' + Array.from({ length: 6 }, (_, index) => `#EXTINF:1,\nseg-${index}.ts`).join('\n') + '\n#EXT-X-ENDLIST\n';
+    const run = assembleHls('https://cdn.test/cancel.m3u8', {
+      signal: controller.signal,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('cancel.m3u8')) return text(playlist);
+        const signal = init?.signal as AbortSignal | undefined;
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(bytes([1])), 5_000);
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new DOMException('aborted', 'AbortError'));
+          }, { once: true });
+        });
+      },
+    });
+    setTimeout(() => controller.abort(), 20);
+    await expect(run).rejects.toThrow(/отменена/i);
+  });
 });
 
 function playlistText(): string {

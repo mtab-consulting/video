@@ -297,3 +297,33 @@ test('выключение функции убирает площадочную 
   await expect(popup.locator('[data-testid="candidate"][data-source-type="page"]')).toHaveCount(0, { timeout: 20_000 });
   await expect(popup.locator('body')).not.toContainText('Скачать через helper');
 });
+
+test('настройки скорости: значения по умолчанию, валидация и сохранение', async () => {
+  const options = await openOptions();
+  const connections = options.locator('#connections-per-file');
+  const files = options.locator('#files-at-once');
+  await expect(connections).toHaveValue('6');
+  await expect(files).toHaveValue('2');
+  await expect(options.locator('#download-hint')).toContainText('не всегда быстрее');
+
+  // Значение выше предела не сохраняется и не уходит в storage.
+  await connections.fill('99');
+  await options.locator('#download-save').click();
+  await expect(options.locator('#download-message')).toContainText('от 1 до 16');
+
+  await connections.fill('8');
+  await files.fill('3');
+  await options.locator('#download-save').click();
+  await expect(options.locator('#download-message')).toContainText('Сохранено');
+
+  await options.reload();
+  await options.waitForSelector('#connections-per-file');
+  await expect(options.locator('#connections-per-file')).toHaveValue('8');
+  await expect(options.locator('#files-at-once')).toHaveValue('3');
+
+  // Возвращаем значения по умолчанию, чтобы не влиять на другие тесты.
+  await options.locator('#connections-per-file').fill('6');
+  await options.locator('#files-at-once').fill('2');
+  await options.locator('#download-save').click();
+  await expect(options.locator('#download-message')).toContainText('Сохранено');
+});

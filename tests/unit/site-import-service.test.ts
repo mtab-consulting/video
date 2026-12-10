@@ -55,6 +55,22 @@ describe('качество в аргументах yt-dlp', () => {
     expect(args).toContain('best[height<=480][ext=mp4]');
   });
 
+  it('просит yt-dlp качать фрагменты параллельно и повторять обрывы', async () => {
+    const { downloadArgs, DEFAULT_CONCURRENT_FRAGMENTS, MAX_CONCURRENT_FRAGMENTS, normalizeFragments } = await import('../../helper/args');
+    const args = downloadArgs({
+      choice: { kind: 'video', maxHeight: 720, container: 'mp4', label: '720p' },
+      url: 'https://youtu.be/dQw4w9WgXcQ',
+      outputTemplate: '/tmp/x/media.%(ext)s',
+    });
+    const fragments = args[args.indexOf('--concurrent-fragments') + 1];
+    expect(Number(fragments)).toBe(DEFAULT_CONCURRENT_FRAGMENTS);
+    expect(args).toContain('--fragment-retries');
+    expect(normalizeFragments(999)).toBe(MAX_CONCURRENT_FRAGMENTS);
+    expect(normalizeFragments(0)).toBe(1);
+    expect(normalizeFragments(Number.NaN)).toBe(DEFAULT_CONCURRENT_FRAGMENTS);
+    expect(normalizeFragments(3)).toBe(3);
+  });
+
   it('пишет заголовок в отдельный файл для имени', async () => {
     const { downloadArgs, TITLE_FILE_NAME } = await import('../../helper/args');
     const args = downloadArgs({

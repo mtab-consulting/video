@@ -1,6 +1,9 @@
 import { formatBytes } from '../common/format';
 import { JSON_SCAN_LIMIT } from '../common/types';
-import { MAX_IN_MEMORY_BYTES, WholeFileError } from '../background/whole-file';
+import { MAX_IN_MEMORY_BYTES } from '../background/whole-file';
+import { WholeFileError, abortedError } from '../common/download-errors';
+import { AdaptiveLimiter, clampConcurrency } from '../common/concurrency';
+import { fetchMediaResponse, rangeHeader, type RetryInfo } from '../background/http';
 import { parseHlsPlaylist, type HlsByteRange, type HlsSegment, type PlaylistParse } from './hls-playlist';
 import { LiveWindowTracker, liveNotice, pollIntervalMs } from './hls-live';
 
@@ -10,7 +13,9 @@ export type ByteSink = {
   write(chunk: Uint8Array): Promise<void>;
 };
 
-const CONCURRENCY = 4;
+/** Сколько сегментов держим в работе одновременно, пока не сказано иное. */
+export const DEFAULT_SEGMENT_CONCURRENCY = 6;
+export const MAX_SEGMENT_CONCURRENCY = 16;
 const ATTEMPTS = 4;
 
 export type AssembleProgress = {
@@ -32,6 +37,8 @@ export type AssembleResult = {
   limit?: 'time' | 'size';
   /** Сколько сегментов встретилось повторно и не попало в файл второй раз. */
   duplicatesSkipped?: number;
+  /** Замер: сколько сегментов качалось одновременно. */
+  peakConcurrency?: number;
 };
 
 export type RecordTick = {
@@ -65,12 +72,17 @@ export async function assembleHls(
     maxBytes?: number;
     sink?: ByteSink;
     record?: RecordControl;
+    /** Отмена сборки: прерывает запросы сегментов. */
+    signal?: AbortSignal;
+    /** Одновременных сегментов: больше не всегда быстрее. */
+    segmentConcurrency?: number;
     onProgress?: (progress: AssembleProgress) => void;
   } = {},
 ): Promise<AssembleResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const maxBytes = options.maxBytes ?? (options.sink ? STREAM_MAX_BYTES : MAX_IN_MEMORY_BYTES);
-  const master = await loadPlaylist(playlistUrl, fetchImpl, options.referrer);
+  const signal = options.signal;
+  const master = await loadPlaylist(playlistUrl, fetchImpl, options.referrer, signal);
   rejectProtected(master);
   let media = master;
   let mediaUrl = playlistUrl;
@@ -78,7 +90,7 @@ export async function assembleHls(
   if (master.kind === 'master') {
     variantUrl = chooseVariant(master, options.variantUrl);
     mediaUrl = variantUrl;
-    media = await loadPlaylist(variantUrl, fetchImpl, options.referrer);
+    media = await loadPlaylist(variantUrl, fetchImpl, options.referrer, signal);
     rejectProtected(media);
     if (media.kind !== 'media' || (media.segments.length === 0 && !options.record)) {
       throw new WholeFileError(
@@ -90,8 +102,14 @@ export async function assembleHls(
   }
   const writer = createWriter(options.sink, maxBytes);
   const mapState = { key: '' };
+  const concurrency = clampConcurrency(
+    options.segmentConcurrency ?? DEFAULT_SEGMENT_CONCURRENCY,
+    { min: 1, max: MAX_SEGMENT_CONCURRENCY },
+  );
   if (options.record) {
-    return recordWindow(mediaUrl, media, fetchImpl, options.referrer, writer, mapState, variantUrl, options.record, options.onProgress);
+    // Для живого эфира окно маленькое и не хочется убегать вперёд по времени:
+    // держим меньше соединений, чем при сборке готового VOD.
+    return recordWindow(mediaUrl, media, fetchImpl, options.referrer, writer, mapState, variantUrl, options.record, options.onProgress, Math.min(concurrency, 4));
   }
   if (media.live || !media.ended) {
     throw new WholeFileError(
@@ -109,11 +127,11 @@ export async function assembleHls(
   }
   let doneSegments = 0;
   options.onProgress?.({ receivedBytes: 0, doneSegments, totalSegments: media.segments.length });
-  await writeOrdered(media.segments, fetchImpl, options.referrer, writer, mapState, () => {
+  const peak = await writeOrdered(media.segments, fetchImpl, options.referrer, writer, mapState, concurrency, signal, () => {
     doneSegments += 1;
     options.onProgress?.({ receivedBytes: writer.size, doneSegments, totalSegments: media.segments.length });
   });
-  return finishResult(media, writer, media.segments.length, variantUrl);
+  return { ...finishResult(media, writer, media.segments.length, variantUrl), peakConcurrency: peak };
 }
 
 async function recordWindow(
@@ -126,6 +144,7 @@ async function recordWindow(
   variantUrl: string | undefined,
   record: RecordControl,
   onProgress: ((progress: AssembleProgress) => void) | undefined,
+  concurrency: number,
 ): Promise<AssembleResult> {
   const tracker = new LiveWindowTracker();
   let playlist = first;
@@ -133,6 +152,7 @@ async function recordWindow(
   let emptyPasses = 0;
   let fragmented = false;
   let limit: 'time' | 'size' | undefined;
+  let peak = 0;
   const clockStart = Date.now();
   let pausedTotal = 0;
   let pauseStarted: number | undefined = record.paused?.() ? clockStart : undefined;
@@ -190,7 +210,9 @@ async function recordWindow(
       tracker.noteShift(playlist.mediaSequence, playlist.segments[0]?.sequence);
     } else {
       emptyPasses = 0;
-      await writeOrdered(pending, fetchImpl, referrer, writer, mapState, () => undefined);
+      // Для записи сигнал не прокидываем внутрь пачки: остановка должна
+      // сохранить уже полученные сегменты, а не превратиться в ошибку.
+      peak = Math.max(peak, await writeOrdered(pending, fetchImpl, referrer, writer, mapState, concurrency, undefined, () => undefined));
       tracker.mark(pending, playlist.discontinuitySequence);
       onProgress?.({ receivedBytes: writer.size, doneSegments: tracker.size, totalSegments: 0 });
       tick();
@@ -221,69 +243,128 @@ async function recordWindow(
   const result = finishResult({ ...playlist, fragmented }, writer, snapshot.seen, variantUrl, liveNotice(snapshot));
   result.duplicatesSkipped = duplicates;
   result.limit = limit;
+  result.peakConcurrency = peak;
   return result;
 }
 
+/**
+ * Качает сегменты параллельно, а пишет — строго по порядку списка.
+ *
+ * Раньше здесь был пул на 4 сегмента, но `await drain()` внутри воркера
+ * выстраивал всю пачку в очередь к записи, и реального выигрыша от
+ * параллельности почти не было. Теперь скачивание и склейка разведены:
+ * сегменты качаются адаптивным окном, готовые ждут в слотах, курсор записи
+ * двигается только по порядку. Ретраи считают ошибку как сигнал снизить окно.
+ */
 async function writeOrdered(
   segments: HlsSegment[],
   fetchImpl: typeof fetch,
   referrer: string | undefined,
   writer: Writer,
   mapState: { key: string },
+  concurrency: number,
+  signal: AbortSignal | undefined,
   onSegment: () => void,
-): Promise<void> {
+): Promise<number> {
   const maps = new Map<string, Uint8Array>();
-  for (const segment of segments) {
-    if (!segment.mapUrl) continue;
+  const mapJobs = new Map<string, Promise<Uint8Array>>();
+  const limiter = new AdaptiveLimiter({ min: 1, max: concurrency, start: concurrency });
+  let active = 0;
+  let peak = 0;
+
+  const fetchSegment = async (url: string, range: HlsByteRange | undefined): Promise<Uint8Array> => {
+    active += 1;
+    peak = Math.max(peak, active);
+    try {
+      return await fetchBytes(fetchImpl, url, range, referrer, MAX_IN_MEMORY_BYTES, signal);
+    } finally {
+      active -= 1;
+    }
+  };
+
+  /** Init-сегмент качается один раз даже при параллельных фрагментах. */
+  const loadMap = async (segment: HlsSegment): Promise<void> => {
+    if (!segment.mapUrl) return;
     const key = mapKey(segment);
-    if (maps.has(key)) continue;
-    maps.set(key, await fetchBytes(fetchImpl, segment.mapUrl, segment.mapByteRange, referrer));
-  }
+    if (maps.has(key)) return;
+    let job = mapJobs.get(key);
+    if (!job) {
+      job = limiter.run(() => fetchSegment(segment.mapUrl!, segment.mapByteRange));
+      mapJobs.set(key, job);
+    }
+    try {
+      const bytes = await job;
+      limiter.note('ok');
+      maps.set(key, bytes);
+    } catch (error) {
+      mapJobs.delete(key);
+      throw error;
+    }
+  };
+
   const slots: Array<Uint8Array | undefined> = new Array(segments.length);
   let cursor = 0;
-  let chain = Promise.resolve();
-  const drain = (): Promise<void> => {
-    chain = chain.then(async () => {
-      while (cursor < segments.length && slots[cursor]) {
-        const segment = segments[cursor];
-        const body = slots[cursor];
-        slots[cursor] = undefined;
-        cursor += 1;
-        if (!segment || !body) {
-          throw new WholeFileError(
-            `Сегмент ${cursor} не скачался.`,
-            'Нажмите «Повторить». Уже полученные сегменты не сохраняются как готовый ролик.',
-            'incomplete',
-          );
-        }
-        if (segment.mapUrl) {
-          const key = mapKey(segment);
-          if (key !== mapState.key) {
-            const init = maps.get(key);
-            if (!init) {
-              throw new WholeFileError(
-                'Не скачан инициализирующий сегмент fMP4.',
-                'Нажмите «Повторить». Без init-сегмента фрагменты не собираются в файл.',
-                'incomplete',
-              );
-            }
-            await writer.push(init);
-            mapState.key = key;
+  let writeChain: Promise<void> = Promise.resolve();
+  const drain = async (): Promise<void> => {
+    while (cursor < segments.length) {
+      const body = slots[cursor];
+      const segment = segments[cursor];
+      if (!body || !segment) return;
+      slots[cursor] = undefined;
+      cursor += 1;
+      if (segment.mapUrl) {
+        const key = mapKey(segment);
+        if (key !== mapState.key) {
+          const init = maps.get(key);
+          if (!init) {
+            throw new WholeFileError(
+              'Не скачан инициализирующий сегмент fMP4.',
+              'Нажмите «Повторить». Без init-сегмента фрагменты не собираются в файл.',
+              'incomplete',
+            );
           }
+          await writer.push(init);
+          mapState.key = key;
         }
-        await writer.push(body);
-        onSegment();
       }
-    });
-    return chain;
+      await writer.push(body);
+      onSegment();
+    }
   };
-  await runPool(segments.length, CONCURRENCY, async (index) => {
-    const segment = segments[index];
-    if (!segment) return;
-    slots[index] = await fetchBytes(fetchImpl, segment.url, segment.byteRange, referrer);
-    await drain();
-  });
-  await chain;
+  let failure: unknown;
+  const scheduleDrain = (): void => {
+    writeChain = writeChain.then(drain).catch((error: unknown) => {
+      failure ??= error;
+    });
+  };
+
+  let next = 0;
+  const lane = async (): Promise<void> => {
+    for (;;) {
+      if (failure != null || signal?.aborted) return;
+      const index = next;
+      if (index >= segments.length) return;
+      next += 1;
+      const segment = segments[index];
+      if (!segment) return;
+      try {
+        await loadMap(segment);
+        const body = await limiter.run(() => fetchSegment(segment.url, segment.byteRange));
+        limiter.note('ok');
+        slots[index] = body;
+        scheduleDrain();
+      } catch (error) {
+        limiter.note('error');
+        failure ??= error;
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, segments.length)) }, () => lane()));
+  await writeChain;
+  if (signal?.aborted) throw abortedError();
+  if (failure != null) throw failure;
   if (cursor !== segments.length) {
     throw new WholeFileError(
       `Сегмент ${cursor + 1} не скачался.`,
@@ -291,6 +372,7 @@ async function writeOrdered(
       'incomplete',
     );
   }
+  return Math.max(peak, 1);
 }
 
 function finishResult(
@@ -398,8 +480,8 @@ function rejectProtected(playlist: PlaylistParse): void {
   );
 }
 
-async function loadPlaylist(url: string, fetchImpl: typeof fetch, referrer?: string): Promise<PlaylistParse> {
-  const bytes = await fetchBytes(fetchImpl, url, undefined, referrer, JSON_SCAN_LIMIT);
+async function loadPlaylist(url: string, fetchImpl: typeof fetch, referrer?: string, signal?: AbortSignal): Promise<PlaylistParse> {
+  const bytes = await fetchBytes(fetchImpl, url, undefined, referrer, JSON_SCAN_LIMIT, signal);
   const text = new TextDecoder().decode(bytes);
   if (!text.includes('#EXTM3U')) {
     throw new WholeFileError(
@@ -419,39 +501,31 @@ async function loadPlaylist(url: string, fetchImpl: typeof fetch, referrer?: str
   return playlist;
 }
 
+/**
+ * Один сегмент. Повторы — только на сетевые ошибки, 408, 425, 429 и 5xx.
+ * 401/403/404 окончательны: повторять их — значит зря тратить трафик и
+ * задерживать честную ошибку до конца таймаута.
+ */
 async function fetchBytes(
   fetchImpl: typeof fetch,
   url: string,
   range: HlsByteRange | undefined,
   referrer: string | undefined,
   maxBytes = MAX_IN_MEMORY_BYTES,
+  signal?: AbortSignal,
+  onRetry?: (info: RetryInfo) => void,
 ): Promise<Uint8Array> {
-  let delay = 200;
-  let lastStatus = 0;
-  for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
-    let response: Response;
-    try {
-      response = await fetchImpl(url, requestInit(referrer, rangeHeader(range)));
-    } catch (error) {
-      const cause = error instanceof Error ? error.message : String(error);
-      if (attempt === ATTEMPTS - 1) {
-        throw new WholeFileError(
-          `Не удалось скачать сегмент: ${cause}`,
-          'Проверьте соединение и доступ к домену CDN, затем нажмите «Повторить».',
-          'network',
-        );
-      }
-      await wait(delay);
-      delay = Math.min(delay * 2, 8000);
-      continue;
-    }
-    lastStatus = response.status;
-    if (response.status === 429 || response.status >= 500) {
-      if (attempt === ATTEMPTS - 1) break;
-      await wait(retryDelay(response.headers.get('retry-after'), delay));
-      delay = Math.min(delay * 2, 8000);
-      continue;
-    }
+  const rangeValue = rangeHeaderFor(range);
+  const response = await fetchMediaResponse(url, {
+    fetchImpl,
+    referrer,
+    range: rangeValue,
+    signal,
+    attempts: ATTEMPTS,
+    onRetry: (info) => onRetry?.(info),
+  });
+  if (response.status >= 400) {
+    void response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) {
       throw new WholeFileError(
         `Сервер отклонил сегмент (HTTP ${response.status}).`,
@@ -466,50 +540,70 @@ async function fetchBytes(
         'http',
       );
     }
-    if (response.status >= 400 || response.status === 0) {
-      throw new WholeFileError(
-        `Сервер вернул HTTP ${response.status} вместо сегмента.`,
-        'Нажмите «Повторить». Если ссылка короткая, запустите воспроизведение ещё раз.',
-        'http',
-      );
-    }
+    throw new WholeFileError(
+      `Сервер вернул HTTP ${response.status} вместо сегмента.`,
+      'Нажмите «Повторить». Если ссылка короткая, запустите воспроизведение ещё раз.',
+      'http',
+    );
+  }
+  const bytes = await readBody(response, maxBytes);
+  if (looksLikeHtml(bytes)) {
+    throw new WholeFileError(
+      'Вместо сегмента пришла HTML-страница.',
+      'Обновите страницу. Если ролик защищён или ссылка истекла, сборка останавливается.',
+      'http',
+    );
+  }
+  return bytes;
+}
+
+async function readBody(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new WholeFileError(
+      'Сегмент больше объёма, который можно собрать.',
+      'Обновите страницу. Если ролик защищён или ссылка истекла, сборка останавливается.',
+      'too-large',
+    );
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
     const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > maxBytes || looksLikeHtml(bytes)) {
+    if (bytes.byteLength > maxBytes) {
       throw new WholeFileError(
-        looksLikeHtml(bytes) ? 'Вместо сегмента пришла HTML-страница.' : 'Сегмент больше объёма, который можно собрать.',
+        'Сегмент больше объёма, который можно собрать.',
         'Обновите страницу. Если ролик защищён или ссылка истекла, сборка останавливается.',
-        looksLikeHtml(bytes) ? 'http' : 'too-large',
+        'too-large',
       );
     }
     return bytes;
   }
-  throw new WholeFileError(
-    `Сегмент не скачался после повторов${lastStatus ? ` (HTTP ${lastStatus})` : ''}.`,
-    'Подождите и нажмите «Повторить». Повторы учитывают Retry-After, но не обходят отказ сервера.',
-    lastStatus >= 500 || lastStatus === 429 ? 'network' : 'http',
-  );
-}
-
-function rangeHeader(range: HlsByteRange | undefined): string | undefined {
-  if (!range || range.start == null) return undefined;
-  return `bytes=${range.start}-${range.start + range.length - 1}`;
-}
-
-function requestInit(referrer: string | undefined, range: string | undefined): RequestInit {
-  const headers = new Headers();
-  if (range) headers.set('Range', range);
-  const init: RequestInit = {
-    method: 'GET',
-    cache: 'no-store',
-    credentials: 'include',
-    redirect: 'follow',
-    headers,
-  };
-  if (referrer) {
-    init.referrer = referrer;
-    init.referrerPolicy = 'strict-origin-when-cross-origin';
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const step = await reader.read();
+      if (step.done) break;
+      total += step.value.byteLength;
+      if (total > maxBytes) {
+        throw new WholeFileError(
+          'Сегмент больше объёма, который можно собрать.',
+          'Обновите страницу. Если ролик защищён или ссылка истекла, сборка останавливается.',
+          'too-large',
+        );
+      }
+      chunks.push(step.value.slice());
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
   }
-  return init;
+  return concat(chunks);
+}
+
+function rangeHeaderFor(range: HlsByteRange | undefined): string | undefined {
+  if (!range || range.start == null) return undefined;
+  return rangeHeader(range.start, range.start + range.length - 1);
 }
 
 function mapKey(segment: HlsSegment): string {
@@ -521,27 +615,6 @@ function looksLikeHtml(bytes: Uint8Array): boolean {
   return head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<head');
 }
 
-function retryDelay(header: string | null, fallback: number): number {
-  if (!header) return fallback;
-  const seconds = Number(header);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 8000);
-  const date = Date.parse(header);
-  if (Number.isFinite(date)) return Math.min(Math.max(0, date - Date.now()), 8000);
-  return fallback;
-}
-
-async function runPool(count: number, limit: number, worker: (index: number) => Promise<void>): Promise<void> {
-  let next = 0;
-  const lanes = Math.max(1, Math.min(limit, count));
-  await Promise.all(Array.from({ length: lanes }, async () => {
-    while (next < count) {
-      const index = next;
-      next += 1;
-      await worker(index);
-    }
-  }));
-}
-
 function concat(pieces: Uint8Array[]): Uint8Array {
   const size = pieces.reduce((sum, piece) => sum + piece.byteLength, 0);
   const out = new Uint8Array(size);
@@ -551,8 +624,4 @@ function concat(pieces: Uint8Array[]): Uint8Array {
     offset += piece.byteLength;
   }
   return out;
-}
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

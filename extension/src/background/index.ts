@@ -28,9 +28,11 @@ import {
 } from '../common/settings';
 import { fullFileSize, sniffMedia } from '../discovery/media-sniff';
 import { assembleHls } from '../discovery/hls-assemble';
-import { probeMedia } from '../discovery/probe';
 import { canStreamToDisk, openDiskStream } from './stream-store';
-import { isShortFile, readWholeFile, WholeFileError } from './whole-file';
+import { isShortFile, readWholeFile, WholeFileError, type ReadWholeFileReport } from './whole-file';
+import { DownloadQueue, QueueDropped } from './download-queue';
+import { readDownloadSettings, writeDownloadSettings } from './download-settings-store';
+import type { DownloadSettings } from '../common/download-settings';
 import {
   createTape,
   isTapeActive,
@@ -75,6 +77,8 @@ const cache = new Map<number, TabSession>();
 let chain: Promise<unknown> = Promise.resolve();
 let lastTargetTabId: number | null = null;
 let panelWindowId: number | null = null;
+/** Общий предел одновременно качаемых файлов; значение приходит из настроек. */
+const downloadQueue = new DownloadQueue(2);
 const listenerFlags = { before: false, headers: false, completed: false, error: false, redirect: false };
 const networkQueue: NetworkObservation[] = [];
 let networkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -624,6 +628,25 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
       }
       return { ok: true, session: await load(tabId) };
     }
+    case 'CANCEL_DOWNLOAD': {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : null;
+      const taskId = typeof message.taskId === 'string' ? message.taskId : '';
+      if (tabId == null || !taskId) return { ok: false, error: 'Нет загрузки, которую можно остановить.' };
+      const queued = downloadQueue.cancel(taskId);
+      const stop = directStops.get(taskId) ?? assembleStops.get(taskId);
+      stop?.abort();
+      // Документ сохранения закрываем, только если он уже открыт: создавать
+      // его ради отмены — лишняя работа и лишняя память.
+      void cancelInOffscreen(taskId);
+      await updateDownload(tabId, taskId, (currentTask) => {
+        if (currentTask.state === 'completed' || currentTask.state === 'failed' || currentTask.state === 'cancelled') return;
+        currentTask.state = 'cancelled';
+        currentTask.error = 'Скачивание отменено.';
+        currentTask.action = 'Нажмите «Скачать» ещё раз, если файл нужен.';
+        currentTask.updatedAt = Date.now();
+      });
+      return { ok: true, cancelled: queued || Boolean(stop), session: await load(tabId) };
+    }
     case 'RECORD_TAB_START': {
       const tabId = typeof message.tabId === 'number' ? message.tabId : await resolveTabId();
       if (tabId == null) return { ok: false, error: 'Откройте вкладку с видео.' };
@@ -829,8 +852,17 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
         loggingEnabled: local.loggingEnabled === true,
         origins: perms.origins ?? [],
         siteImport: importSettings,
+        download: await readDownloadSettings(),
         companionAllowed: await hasCompanionPermission(),
       };
+    }
+    case 'SET_DOWNLOAD_SETTINGS': {
+      const settings = await writeDownloadSettings({
+        connectionsPerFile: typeof message.connectionsPerFile === 'number' ? message.connectionsPerFile : undefined,
+        filesAtOnce: typeof message.filesAtOnce === 'number' ? message.filesAtOnce : undefined,
+      });
+      downloadQueue.setLimit(settings.filesAtOnce);
+      return { ok: true, download: settings };
     }
     case 'SET_SITE_IMPORT': {
       const patch: { enabled?: boolean; companionUrl?: string; companionToken?: string } = {};
@@ -912,88 +944,182 @@ async function downloadDirect(tabId: number, candidateId: string): Promise<Downl
   task.error = undefined;
   task.action = undefined;
   await rememberTask(tabId, task);
-  const probe = await probeMedia(candidate.url, fetch, Date.now(), candidate.pageUrl);
-  await mutate(tabId, (current) => {
-    const live = findCandidate(current, candidateId);
-    const currentTask = current.downloads.find((item) => item.id === task.id);
-    if (live && probe.ok) {
-      live.validation = probe.validation;
-      if (probe.status) live.httpStatus = probe.status;
-      if (probe.mime) live.mimeType = probe.mime;
-      if (probe.contentLength) live.contentLength = probe.contentLength;
-    } else if (live && probe.code !== 'NETWORK_ERROR') {
-      live.validation = probe.validation;
-      if (probe.status) live.httpStatus = probe.status;
-      live.diagnosticCodes ??= [];
-      if (probe.code && !live.diagnosticCodes.includes(probe.code)) live.diagnosticCodes.push(probe.code);
-      live.diagnosticHints ??= [];
-      if (probe.message && !live.diagnosticHints.includes(probe.message)) live.diagnosticHints.push(probe.message);
-    }
-    if (!currentTask) return;
-    const skipCheck = !probe.ok && probe.code === 'NETWORK_ERROR';
-    if ((!probe.ok && !skipCheck) || !live?.url) {
-      currentTask.state = 'failed';
-      currentTask.error = probe.message;
-      currentTask.action = probe.action;
+
+  const settings = await readDownloadSettings();
+  downloadQueue.setLimit(settings.filesAtOnce);
+  if (downloadQueue.active + downloadQueue.waiting > 0) {
+    await updateDownload(tabId, task.id, (currentTask) => {
+      currentTask.action = 'В очереди: одновременно качается не больше файлов, чем задано в настройках.';
       currentTask.updatedAt = Date.now();
-      return;
-    }
+    });
+  }
+
+  // Загрузку не ждём в ответе на сообщение: popup живёт 4 секунды и на
+  // долгом файле писал «фон не отвечает», хотя загрузка шла нормально.
+  // Прогресс и результат приходят через storage.session и DOWNLOAD_PROGRESS.
+  void runDirectInQueue(tabId, candidateId, task.id, candidate, settings);
+  return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+}
+
+async function runDirectInQueue(
+  tabId: number,
+  candidateId: string,
+  taskId: string,
+  candidate: Candidate,
+  settings: DownloadSettings,
+): Promise<void> {
+  try {
+    await downloadQueue.run({
+      key: taskId,
+      run: () => directJob(tabId, candidateId, taskId, candidate, settings),
+      onDropped: () => {
+        void updateDownload(tabId, taskId, (currentTask) => {
+          currentTask.state = 'cancelled';
+          currentTask.error = 'Скачивание отменено до начала.';
+          currentTask.updatedAt = Date.now();
+        });
+      },
+    });
+  } catch (error) {
+    // Отмена и снятие с очереди уже отражены в задаче.
+    if (error instanceof QueueDropped) return;
+    const message = error instanceof Error ? error.message : String(error);
+    const action = error instanceof WholeFileError ? error.action : 'Нажмите «Повторить».';
+    await updateDownload(tabId, taskId, (currentTask) => {
+      if (currentTask.state === 'cancelled' || currentTask.state === 'completed') return;
+      currentTask.state = error instanceof WholeFileError && error.code === 'too-large' ? 'unsupported' : 'failed';
+      currentTask.error = message;
+      currentTask.action = action;
+      currentTask.updatedAt = Date.now();
+    });
+  }
+}
+
+/**
+ * Один проход: проверка содержимого и скачивание — одно и то же чтение.
+ * Раньше сначала шла проба `bytes=0-31` (тело выбрасывалось), потом файл
+ * качался целиком: сервер получал два запроса, а первые 32 байта — дважды.
+ */
+async function directJob(tabId: number, candidateId: string, taskId: string, candidate: Candidate, settings: DownloadSettings): Promise<void> {
+  const url = candidate.url!;
+  const expected = candidate.contentLength && candidate.contentLength > 0 ? candidate.contentLength : undefined;
+  await updateDownload(tabId, taskId, (currentTask) => {
     currentTask.state = 'downloading';
-    currentTask.filename = filenameFor(live.title, live.url, probe.mime || live.mimeType);
-    currentTask.totalBytes = probe.contentLength ?? live.contentLength;
-    currentTask.expectedBytes = probe.contentLength ?? live.contentLength;
-    if (skipCheck) currentTask.action = 'Проверка не ответила. Файл сохраняется через загрузки браузера.';
+    currentTask.error = undefined;
+    currentTask.action = expected
+      ? `Качаем несколькими соединениями (до ${settings.connectionsPerFile}).`
+      : 'Качаем файл. Число соединений подбирается по ответу сервера.';
+    if (expected) {
+      currentTask.totalBytes = expected;
+      currentTask.expectedBytes = expected;
+    }
     currentTask.updatedAt = Date.now();
   });
-  const refreshed = findCandidate(await load(tabId), candidateId);
-  const stored = (await load(tabId)).downloads.find((item) => item.id === task.id);
-  if (!stored || stored.state === 'failed' || !refreshed?.url) return stored ?? task;
-  const expected = refreshed.contentLength ?? stored.expectedBytes;
-  if (probe.code === 'NETWORK_ERROR') {
-    return downloadWithBrowser(tabId, task.id, refreshed.url, stored.filename, expected);
+  if (typeof URL.createObjectURL !== 'function') {
+    await saveDirectThroughOffscreen({
+      tabId,
+      taskId,
+      url,
+      filename: candidate.title ? filenameFor(candidate.title, url, candidate.mimeType) : undefined,
+      mime: candidate.mimeType,
+      expectedBytes: expected,
+      referrer: candidate.pageUrl,
+      connections: settings.connectionsPerFile,
+    });
+    return;
   }
-  const saved = await saveCompleteFile({
-    tabId,
-    taskId: task.id,
-    url: refreshed.url,
-    filename: stored.filename,
-    mime: refreshed.mimeType,
-    expectedBytes: expected,
-    referrer: refreshed.pageUrl,
-  });
-  if (saved === 'saved' || saved === 'failed') {
-    return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
-  }
+  const abort = new AbortController();
+  directStops.set(taskId, abort);
+  let report: ReadWholeFileReport | undefined;
   try {
-    await updateDownload(tabId, task.id, (currentTask) => {
-      currentTask.state = 'retrying';
-      currentTask.error = undefined;
-      currentTask.action = 'Собираем файл через загрузки браузера и сверим размер с роликом.';
-      if (expected) currentTask.expectedBytes = expected;
+    const file = await readWholeFile(url, {
+      expectedBytes: expected,
+      referrer: candidate.pageUrl,
+      connections: settings.connectionsPerFile,
+      signal: abort.signal,
+      onProgress: (received, total) => reportDownloadProgress(tabId, taskId, received, total),
+      onReport: (value) => {
+        report = value;
+      },
+    });
+    const sniffed = sniffMedia(file.report.head.length > 0 ? file.report.head : file.bytes.subarray(0, 64), report?.mime || candidate.mimeType || '');
+    if (!sniffed.ok && !(report?.mime || candidate.mimeType || '').match(/^(video|audio)\//)) {
+      throw new WholeFileError(
+        sniffed.reason,
+        'Проверка содержимого не подтвердила медиафайл. Повторите после начала воспроизведения.',
+        'http',
+      );
+    }
+    const mime = sniffed.mime || report?.mime || candidate.mimeType || 'application/octet-stream';
+    const filename = filenameFor(candidate.title, url, mime);
+    await mutate(tabId, (current) => {
+      const live = findCandidate(current, candidateId);
+      if (live) {
+        live.validation = 'valid';
+        if (report?.status) live.httpStatus = report.status;
+        if (mime) live.mimeType = mime;
+        if (file.total > 0) live.contentLength = file.total;
+      }
+    });
+    await updateDownload(tabId, taskId, (currentTask) => {
+      currentTask.filename = filename;
+      currentTask.totalBytes = file.total;
+      currentTask.expectedBytes = file.total;
+      currentTask.action = report && !report.ranged
+        ? 'Сервер не поддерживает докачку по Range: файл скачан одним соединением.'
+        : undefined;
       currentTask.updatedAt = Date.now();
     });
-    const downloadId = await browser.downloads.download({
-      url: refreshed.url,
-      filename: stored.filename,
-      conflictAction: 'uniquify',
-      saveAs: false,
-    });
-    await updateDownload(tabId, task.id, (currentTask) => {
-      currentTask.browserDownloadId = downloadId;
-      currentTask.state = 'downloading';
-      currentTask.updatedAt = Date.now();
-    });
-    scheduleProgressPoll();
-  } catch (fallbackError) {
-    const message = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
-    await updateDownload(tabId, task.id, (currentTask) => {
-      currentTask.state = 'failed';
-      currentTask.error = `Браузер не начал скачивание: ${message}`;
-      currentTask.action = 'Разрешите доступ к домену файла и нажмите «Повторить». Вкладку можно закрыть: загрузка от неё не зависит.';
-      currentTask.updatedAt = Date.now();
-    });
+    await saveBlob(tabId, taskId, file.bytes, filename, mime);
+  } catch (error) {
+    if (abort.signal.aborted && !(error instanceof WholeFileError)) throw abortedDownload();
+    throw error;
+  } finally {
+    directStops.delete(taskId);
   }
-  return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+}
+
+/**
+ * Safari и Firefox иногда дают загрузку без `URL.createObjectURL` в фоне:
+ * тогда файл собирает offscreen-документ. Настройка соединений передаётся ему
+ * тем же сообщением, чтобы скорость не зависела от того, где идёт загрузка.
+ */
+async function saveDirectThroughOffscreen(input: {
+  tabId: number;
+  taskId: string;
+  url: string;
+  filename?: string;
+  mime?: string;
+  expectedBytes?: number;
+  referrer?: string;
+  connections: number;
+}): Promise<void> {
+  const result = await saveThroughOffscreen(input);
+  if (!result.ok || !result.objectUrl) {
+    throw new WholeFileError(
+      result.error || 'Не удалось сохранить целый файл.',
+      result.action || 'Нажмите «Повторить».',
+      result.code === 'too-large' ? 'too-large' : result.code === 'network' ? 'network' : 'http',
+    );
+  }
+  const downloadId = await downloadObjectUrl(result.objectUrl, input.filename);
+  const [item] = await browser.downloads.search({ id: downloadId });
+  await updateDownload(input.tabId, input.taskId, (currentTask) => {
+    currentTask.browserDownloadId = downloadId;
+    currentTask.expectedBytes = result.total ?? result.size ?? input.expectedBytes;
+    currentTask.bytesReceived = result.size;
+    if (item) applyDownloadSnapshot(currentTask, item);
+    else currentTask.state = 'completed';
+    currentTask.updatedAt = Date.now();
+  });
+  await browser.runtime.sendMessage({ type: 'OFFSCREEN_REVOKE', url: result.objectUrl }).catch(() => undefined);
+}
+
+const directStops = new Map<string, AbortController>();
+const assembleStops = new Map<string, AbortController>();
+
+function abortedDownload(): WholeFileError {
+  return new WholeFileError('Скачивание отменено.', 'Нажмите «Скачать» ещё раз, если файл нужен.', 'aborted');
 }
 
 type PageBlob =
@@ -1190,17 +1316,36 @@ async function downloadHls(tabId: number, candidateId: string, variantUrl?: stri
   task.action = undefined;
   task.filename = filenameForAssembled(candidate.title, candidate.url, 'ts');
   await rememberTask(tabId, task);
+  const settings = await readDownloadSettings();
+  // Сборка длинная: отвечаем сразу, прогресс и результат идут сообщениями.
+  void runHlsAssembly(tabId, task.id, candidate, allowedVariant, task.filename, settings);
+  return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
+}
+
+async function runHlsAssembly(
+  tabId: number,
+  taskId: string,
+  candidate: Candidate,
+  variantUrl: string | undefined,
+  filename: string | undefined,
+  settings: DownloadSettings,
+): Promise<void> {
+  const abort = new AbortController();
+  assembleStops.set(taskId, abort);
   try {
     const saved = await assembleAndSave({
       tabId,
-      taskId: task.id,
-      url: candidate.url,
-      variantUrl: allowedVariant,
-      filename: task.filename,
+      taskId,
+      url: candidate.url || '',
+      variantUrl,
+      filename,
       referrer: candidate.pageUrl,
+      segmentConcurrency: settings.connectionsPerFile,
+      signal: abort.signal,
     });
     if (!saved.ok) {
-      await updateDownload(tabId, task.id, (currentTask) => {
+      await updateDownload(tabId, taskId, (currentTask) => {
+        if (currentTask.state === 'cancelled') return;
         currentTask.state = 'failed';
         currentTask.error = saved.error || 'Сборка сегментов не завершилась.';
         currentTask.action = saved.action || 'Нажмите «Повторить сборку».';
@@ -1210,14 +1355,16 @@ async function downloadHls(tabId: number, candidateId: string, variantUrl?: stri
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const action = error instanceof WholeFileError ? error.action : 'Нажмите «Повторить сборку».';
-    await updateDownload(tabId, task.id, (currentTask) => {
-      currentTask.state = 'failed';
+    await updateDownload(tabId, taskId, (currentTask) => {
+      if (currentTask.state === 'cancelled') return;
+      currentTask.state = abort.signal.aborted ? 'cancelled' : 'failed';
       currentTask.error = message;
       currentTask.action = action;
       currentTask.updatedAt = Date.now();
     });
+  } finally {
+    assembleStops.delete(taskId);
   }
-  return (await load(tabId)).downloads.find((item) => item.id === task.id) ?? task;
 }
 
 async function assembleAndSave(input: {
@@ -1227,6 +1374,8 @@ async function assembleAndSave(input: {
   variantUrl?: string;
   filename?: string;
   referrer?: string;
+  segmentConcurrency?: number;
+  signal?: AbortSignal;
 }): Promise<OffscreenResult> {
   const report = (done: number, total: number): void => {
     void updateDownload(input.tabId, input.taskId, (currentTask) => {
@@ -1244,6 +1393,8 @@ async function assembleAndSave(input: {
         variantUrl: input.variantUrl,
         referrer: input.referrer,
         sink: disk?.sink,
+        segmentConcurrency: input.segmentConcurrency,
+        signal: input.signal,
         onProgress: (progress) => report(progress.doneSegments, progress.totalSegments),
       });
       const filename = filenameForAssembled(undefined, input.url, file.extension);
@@ -1532,61 +1683,6 @@ async function downloadObjectUrl(url: string, filename?: string): Promise<number
   return downloadId;
 }
 
-async function saveCompleteFile(input: {
-  tabId: number;
-  taskId: string;
-  url: string;
-  filename?: string;
-  mime?: string;
-  expectedBytes?: number;
-  referrer?: string;
-}): Promise<'saved' | 'failed' | 'fallback'> {
-  try {
-    if (typeof URL.createObjectURL === 'function') {
-      const file = await readWholeFile(input.url, {
-        expectedBytes: input.expectedBytes,
-        referrer: input.referrer,
-        onProgress: (received, total) => reportDownloadProgress(input.tabId, input.taskId, received, total),
-      });
-      await saveBlob(input.tabId, input.taskId, file.bytes, input.filename, input.mime);
-      return 'saved';
-    }
-    const result = await saveThroughOffscreen(input);
-    if (!result.ok || !result.objectUrl) {
-      await updateDownload(input.tabId, input.taskId, (currentTask) => {
-        currentTask.state = 'failed';
-        currentTask.error = result.error || 'Не удалось сохранить целый файл.';
-        currentTask.action = result.action || 'Нажмите «Повторить».';
-        currentTask.updatedAt = Date.now();
-      });
-      return result.code === 'too-large' || result.code === 'network' ? 'fallback' : 'failed';
-    }
-    const downloadId = await downloadObjectUrl(result.objectUrl, input.filename);
-    const [item] = await browser.downloads.search({ id: downloadId });
-    await updateDownload(input.tabId, input.taskId, (currentTask) => {
-      currentTask.browserDownloadId = downloadId;
-      currentTask.expectedBytes = result.total ?? result.size ?? input.expectedBytes;
-      currentTask.bytesReceived = result.size;
-      if (item) applyDownloadSnapshot(currentTask, item);
-      else currentTask.state = 'completed';
-      currentTask.updatedAt = Date.now();
-    });
-    await browser.runtime.sendMessage({ type: 'OFFSCREEN_REVOKE', url: result.objectUrl }).catch(() => undefined);
-    return 'saved';
-  } catch (error) {
-    if (error instanceof WholeFileError && (error.code === 'incomplete' || error.code === 'http')) {
-      await updateDownload(input.tabId, input.taskId, (currentTask) => {
-        currentTask.state = 'failed';
-        currentTask.error = error.message;
-        currentTask.action = error.action;
-        currentTask.updatedAt = Date.now();
-      });
-      return 'failed';
-    }
-    return 'fallback';
-  }
-}
-
 function reportDownloadProgress(tabId: number, taskId: string, received: number, total?: number): void {
   const now = Date.now();
   if (received !== total && now - (progressMarks.get(taskId) ?? 0) < 400) return;
@@ -1625,6 +1721,8 @@ async function saveThroughOffscreen(input: {
   mime?: string;
   expectedBytes?: number;
   referrer?: string;
+  connections?: number;
+  filesAtOnce?: number;
 }): Promise<OffscreenResult> {
   await ensureOffscreen();
   const response = await browser.runtime.sendMessage({ type: 'OFFSCREEN_SAVE', ...input });
@@ -1654,6 +1752,18 @@ async function ensureOffscreen(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new WholeFileError('Страница сохранения не ответила.', 'Нажмите «Повторить».', 'network');
+}
+
+/** Отмена в offscreen-документе только если он уже открыт. */
+async function cancelInOffscreen(taskId: string): Promise<void> {
+  const offscreen = (globalThis as { chrome?: { offscreen?: { hasDocument: () => Promise<boolean> } } }).chrome?.offscreen;
+  if (!offscreen) return;
+  try {
+    if (!(await offscreen.hasDocument())) return;
+  } catch {
+    return;
+  }
+  await browser.runtime.sendMessage({ type: 'OFFSCREEN_CANCEL', taskId }).catch(() => undefined);
 }
 
 async function updateDownload(tabId: number, taskId: string, fn: (task: DownloadTask) => void): Promise<void> {
@@ -1723,46 +1833,6 @@ async function rememberTask(tabId: number, task: DownloadTask): Promise<Download
     session.downloads = session.downloads.slice(0, 20);
   });
   return task;
-}
-
-async function downloadWithBrowser(tabId: number, taskId: string, url: string, filename?: string, expected?: number): Promise<DownloadTask> {
-  const session = await load(tabId);
-  const task = session.downloads.find((item) => item.id === taskId);
-  try {
-    await updateDownload(tabId, taskId, (currentTask) => {
-      currentTask.state = 'downloading';
-      currentTask.error = undefined;
-      currentTask.action = 'Сохраняем через загрузки браузера.';
-      if (expected) currentTask.expectedBytes = expected;
-      currentTask.updatedAt = Date.now();
-    });
-    const downloadId = await browser.downloads.download({
-      url,
-      filename,
-      conflictAction: 'uniquify',
-      saveAs: false,
-    });
-    await updateDownload(tabId, taskId, (currentTask) => {
-      currentTask.browserDownloadId = downloadId;
-      currentTask.state = 'downloading';
-      currentTask.updatedAt = Date.now();
-    });
-    scheduleProgressPoll();
-  } catch (fallbackError) {
-    const message = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
-    await updateDownload(tabId, taskId, (currentTask) => {
-      currentTask.state = 'failed';
-      currentTask.error = `Браузер не начал скачивание: ${message}`;
-      currentTask.action = 'Разрешите доступ к домену файла и нажмите «Повторить». Вкладку можно закрыть: загрузка от неё не зависит.';
-      currentTask.updatedAt = Date.now();
-    });
-  }
-  return (await load(tabId)).downloads.find((item) => item.id === taskId) ?? task ?? {
-    id: taskId,
-    candidateId: '',
-    state: 'failed',
-    updatedAt: Date.now(),
-  };
 }
 
 async function resolveTabId(windowId?: number): Promise<number | null> {
