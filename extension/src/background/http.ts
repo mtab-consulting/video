@@ -1,4 +1,4 @@
-import { abortedError, WholeFileError } from '../common/download-errors';
+import { abortedError, networkFailure } from '../common/download-errors';
 
 /**
  * Общий HTTP-слой загрузок: заголовки, повторы и отказ от лишних cookie.
@@ -7,7 +7,10 @@ import { abortedError, WholeFileError } from '../common/download-errors';
  * - повторяем только сетевые ошибки, 408, 425, 429 и 5xx; 401/403/404/416 —
  *   окончательные ответы, их повтор бессмысленно жжёт трафик;
  * - backoff экспоненциальный, с учётом `Retry-After`, без «молчаливых» пауз
- *   больше 8 секунд;
+ *   больше 8 секунд; сетевой срыв ждёт дольше ответа 5xx: после сна или смены
+ *   сети соединению нужны секунды, а не сотни миллисекунд;
+ * - заголовки ответа ждём не дольше `HEADERS_TIMEOUT_MS`: «мёртвый» сокет после
+ *   пробуждения иначе держит загрузку до сетевого таймаута браузера (минуты);
  * - `Range` запрашиваем одним диапазоном: такие запросы CORS-safelisted;
  * - cookie отправляем только на свой origin страницы. Третьему CDN они обычно
  *   не нужны, а `credentials: 'include'` ломает CORS с `Access-Control-Allow-Origin: *`
@@ -20,6 +23,9 @@ export type FetchContext = {
   fetchImpl?: typeof fetch;
   referrer?: string;
   signal?: AbortSignal;
+  /** Первая пауза перед повтором после сетевого срыва; дальше удваивается. */
+  networkRetryBaseMs?: number;
+  headersTimeoutMs?: number;
 };
 
 export type RetryInfo = {
@@ -30,8 +36,12 @@ export type RetryInfo = {
 };
 
 export const RETRY_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+/** Попыток на один запрос, включая первую. */
+export const DEFAULT_ATTEMPTS = 4;
 const MAX_DELAY_MS = 8_000;
 const BASE_DELAY_MS = 200;
+const NETWORK_BASE_DELAY_MS = 500;
+const HEADERS_TIMEOUT_MS = 30_000;
 
 export function rangeHeader(start: number, endInclusive: number): string {
   return `bytes=${start}-${endInclusive}`;
@@ -83,6 +93,32 @@ export function backoffDelay(attempt: number): number {
   return Math.min(BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1), MAX_DELAY_MS);
 }
 
+/** 0,5 → 1 → 2 с между четырьмя попытками: секунды, чтобы сеть вернулась после сна. */
+export function networkBackoffDelay(attempt: number, base = NETWORK_BASE_DELAY_MS): number {
+  return Math.min(base * 2 ** Math.max(0, attempt - 1), MAX_DELAY_MS);
+}
+
+/**
+ * Сигнал одной попытки: общий сигнал отмены плюс таймер на заголовки. Таймер
+ * снимается, как только пришёл ответ, а связь с отменой остаётся — тело ответа
+ * по-прежнему обрывается кнопкой «Отменить».
+ */
+function attemptSignal(outer: AbortSignal | undefined, timeoutMs: number): { signal?: AbortSignal; timedOut: () => boolean; done: () => void } {
+  const anyOf = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  if (!(timeoutMs > 0) || typeof anyOf !== 'function') return { signal: outer, timedOut: () => false, done: () => undefined };
+  const timer = new AbortController();
+  let fired = false;
+  const handle = setTimeout(() => {
+    fired = true;
+    timer.abort();
+  }, timeoutMs);
+  return {
+    signal: anyOf.call(AbortSignal, outer ? [outer, timer.signal] : [timer.signal]),
+    timedOut: () => fired,
+    done: () => clearTimeout(handle),
+  };
+}
+
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
@@ -115,24 +151,26 @@ export type FetchResponseOptions = FetchContext & {
  */
 export async function fetchMediaResponse(url: string, options: FetchResponseOptions = {}): Promise<Response> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const attempts = Math.max(1, options.attempts ?? 3);
+  const attempts = Math.max(1, options.attempts ?? DEFAULT_ATTEMPTS);
+  const headersTimeoutMs = options.headersTimeoutMs ?? HEADERS_TIMEOUT_MS;
   let lastError: unknown;
-  let lastStatus = 0;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     if (options.signal?.aborted) throw abortedError();
+    const guard = attemptSignal(options.signal, headersTimeoutMs);
     let response: Response;
     try {
-      response = await fetchImpl(url, requestInitFor(options, url, options.range, options.cache ?? 'default'));
+      response = await fetchImpl(url, requestInitFor({ ...options, signal: guard.signal }, url, options.range, options.cache ?? 'default'));
     } catch (error) {
       if (options.signal?.aborted) throw abortedError();
-      lastError = error;
+      lastError = guard.timedOut() ? new Error(`нет ответа за ${Math.max(1, Math.ceil(headersTimeoutMs / 1000))} с`) : error;
       if (attempt === attempts) break;
-      const delayMs = backoffDelay(attempt);
-      options.onRetry?.({ attempt, delayMs, error: error instanceof Error ? error.message : String(error) });
+      const delayMs = networkBackoffDelay(attempt, options.networkRetryBaseMs);
+      options.onRetry?.({ attempt, delayMs, error: lastError instanceof Error ? lastError.message : String(lastError) });
       await sleep(delayMs, options.signal);
       continue;
+    } finally {
+      guard.done();
     }
-    lastStatus = response.status;
     if (RETRY_STATUS.has(response.status) && attempt < attempts) {
       const delayMs = retryDelay(response.headers.get('retry-after'), backoffDelay(attempt));
       void response.body?.cancel().catch(() => undefined);
@@ -142,12 +180,7 @@ export async function fetchMediaResponse(url: string, options: FetchResponseOpti
     }
     return response;
   }
-  const cause = lastError instanceof Error ? lastError.message : lastError ? String(lastError) : `HTTP ${lastStatus}`;
-  throw new WholeFileError(
-    `Сеть не отдала данные: ${cause}`,
-    'Проверьте соединение и повторите. Повторы не обходят отказ сервера.',
-    lastError ? 'network' : 'http',
-  );
+  throw networkFailure(url, lastError, attempts);
 }
 
 export type ContentRange = { start: number; end: number; total?: number };

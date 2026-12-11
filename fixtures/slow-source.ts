@@ -36,7 +36,7 @@ const DEFAULT_LATENCY = 50;
 const CHUNK = 32 * 1024;
 
 /** Детерминированное содержимое: файл не сжимается и одинаков между прогонами. */
-function content(size: number): Uint8Array {
+export function content(size: number): Uint8Array {
   if (body && bodySize === size) return body;
   const next = new Uint8Array(size);
   let seed = 0x2545f491;

@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleSlow, isSlowRoute } from './slow-source';
+import { handleFlaky, isFlakyRoute } from './flaky-source';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 let liveSequence = 20;
@@ -75,6 +76,10 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
   }
   if (isSlowRoute(url.pathname)) {
     handleSlow(req, res, url);
+    return;
+  }
+  if (isFlakyRoute(url.pathname)) {
+    handleFlaky(req, res, url);
     return;
   }
   if (url.pathname === '/media/protected.mp4') {

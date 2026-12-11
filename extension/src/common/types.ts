@@ -193,6 +193,8 @@ export type InaccessibleFrame = {
 export type PermissionGap = {
   origin: string;
   reason: string;
+  /** `download` — с этого домена идёт сам файл, а не встроенный плеер. */
+  kind?: 'download';
 };
 
 export type TabSession = {

@@ -1,4 +1,4 @@
-import type { DiagnosticCode, DiagnosticItem, TabSession } from './types';
+import type { DiagnosticCode, DiagnosticItem, PermissionGap, TabSession } from './types';
 
 const ORDER: DiagnosticCode[] = [
   'PERMISSION_REQUIRED',
@@ -36,8 +36,17 @@ function hostOf(origin: string): string {
   }
 }
 
-export function permissionDiagnostic(origin: string, reason: string): DiagnosticItem {
+export function permissionDiagnostic(origin: string, reason: string, kind?: PermissionGap['kind']): DiagnosticItem {
   const host = hostOf(origin);
+  if (kind === 'download') {
+    return {
+      code: 'PERMISSION_REQUIRED',
+      subject: origin,
+      title: 'Нет доступа к серверу видео',
+      detail: `Файл идёт с ${host}, а доступа к этому домену у расширения нет. Поэтому отказ сервера браузер показывает только как сетевую ошибку. ${reason}`,
+      action: `Разрешите доступ к ${host} и нажмите «Повторить». Разрешение остаётся в браузере и никуда не отправляется.`,
+    };
+  }
   return {
     code: 'PERMISSION_REQUIRED',
     subject: origin,
@@ -62,7 +71,7 @@ export function buildDiagnostics(session: TabSession): DiagnosticItem[] {
   for (const gap of session.permissionGaps) {
     if (seenOrigins.has(gap.origin)) continue;
     seenOrigins.add(gap.origin);
-    items.push(permissionDiagnostic(gap.origin, gap.reason));
+    items.push(permissionDiagnostic(gap.origin, gap.reason, gap.kind));
   }
 
   if (visible.some((candidate) => candidate.drm === 'confirmed' || candidate.drm === 'suspected')) {
