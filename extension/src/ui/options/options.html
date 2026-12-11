@@ -99,6 +99,13 @@
       <p>Журнал выключен по умолчанию и не попадает в диагностический отчёт вместе с подписанными ссылками.</p>
       <button type="button" id="clear">Удалить локальные данные расширения</button>
       <p id="message"></p>
+
+      <h2>Диагностика</h2>
+      <p><code id="build-stamp" data-testid="build-stamp"></code></p>
+      <p class="hint">
+        Commit и время сборки вшиваются при <code>npm run build</code>. Если здесь не тот commit, что в архиве или в
+        репозитории, браузер держит старую сборку: удалите расширение и установите папку <code>dist</code> заново.
+      </p>
     </main>
     <script src="options.js"></script>
   </body>

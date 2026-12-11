@@ -20,6 +20,7 @@ import {
   type TapeState,
 } from '../../common/recording';
 import { pauseLocalCapture, startLocalCapture, stopLocalCapture } from '../recording-client';
+import { shortBuild } from '../../common/build-info';
 
 let tabId: number | null = null;
 let origin = '';
@@ -36,6 +37,8 @@ const listNode = document.querySelector<HTMLElement>('#list')!;
 const archivedNode = document.querySelector<HTMLElement>('#archived')!;
 const segmentsNode = document.querySelector<HTMLElement>('#segments')!;
 const reportNode = document.querySelector<HTMLElement>('#report')!;
+
+document.querySelector('#build-stamp')!.textContent = shortBuild();
 
 document.querySelector('#open-options')?.addEventListener('click', () => {
   void browser.runtime.openOptionsPage();

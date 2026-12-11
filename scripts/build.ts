@@ -1,10 +1,13 @@
-import { cpSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
+import { readBuildStamp } from './build-stamp';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const baseVersion = (JSON.parse(readFileSync(path.join(root, 'extension/manifests/chrome.json'), 'utf8')) as { version: string }).version;
+const stamp = readBuildStamp(root, baseVersion);
 
 const entries = [
   ['extension/src/background/index.ts', 'background.js'],
@@ -21,6 +24,7 @@ async function bundle(outDir: string, entry: string, fileName: string, emptyOutD
     root,
     publicDir: false,
     logLevel: 'warn',
+    define: { __UVD_BUILD__: JSON.stringify(stamp) },
     build: {
       outDir,
       emptyOutDir,
@@ -129,14 +133,16 @@ async function buildHelper(outDir: string): Promise<void> {
   renameSync(path.join(outDir, 'main.js'), path.join(outDir, 'uvd-companion.mjs'));
 }
 
-function copyStatic(outDir: string, manifest: string): void {  mkdirSync(path.join(outDir, 'icons'), { recursive: true });
+function copyStatic(outDir: string, manifest: string): void {
+  mkdirSync(path.join(outDir, 'icons'), { recursive: true });
   for (const size of [16, 32, 48, 128]) writeIcon(path.join(outDir, 'icons', `icon${size}.png`), size);
   cpSync(path.join(root, 'extension/src/ui/popup/popup.html'), path.join(outDir, 'popup.html'));
   cpSync(path.join(root, 'extension/src/ui/popup/popup.css'), path.join(outDir, 'popup.css'));
   cpSync(path.join(root, 'extension/src/ui/options/options.html'), path.join(outDir, 'options.html'));
   cpSync(path.join(root, 'extension/src/ui/options/options.css'), path.join(outDir, 'options.css'));
   cpSync(path.join(root, 'extension/src/background/offscreen.html'), path.join(outDir, 'offscreen.html'));
-  cpSync(path.join(root, 'extension/manifests', manifest), path.join(outDir, 'manifest.json'));
+  const source = JSON.parse(readFileSync(path.join(root, 'extension/manifests', manifest), 'utf8')) as Record<string, unknown>;
+  writeFileSync(path.join(outDir, 'manifest.json'), `${JSON.stringify({ ...source, version: stamp.version }, null, 2)}\n`);
 }
 
 const chromeDir = path.join(root, 'dist/chrome');
@@ -156,3 +162,4 @@ cpSync(chromeDir, firefoxDir, { recursive: true });
 copyStatic(firefoxDir, 'firefox.json');
 await buildHelper(helperDir);
 console.log('Сборки готовы: dist/chrome, dist/firefox и dist/helper');
+console.log(`Отпечаток: версия ${stamp.version}, commit ${stamp.commit}, собрано ${stamp.builtAt}`);

@@ -1,4 +1,5 @@
 import browser from 'webextension-polyfill';
+import { shortBuild } from '../../common/build-info';
 import { hasCompanionPermission, normalizeCompanionUrl } from '../../common/settings';
 import { describeCompanionError, type CompanionError, type CompanionHealth } from '../../common/site-import';
 import {
@@ -20,6 +21,8 @@ const connectionsPerFile = document.querySelector<HTMLInputElement>('#connection
 const filesAtOnce = document.querySelector<HTMLInputElement>('#files-at-once')!;
 const downloadHint = document.querySelector<HTMLElement>('#download-hint')!;
 const downloadMessage = document.querySelector<HTMLElement>('#download-message')!;
+
+document.querySelector('#build-stamp')!.textContent = shortBuild();
 
 logging.addEventListener('change', () => {
   void browser.runtime.sendMessage({ type: 'SET_LOGGING', enabled: logging.checked });

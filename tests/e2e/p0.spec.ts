@@ -91,6 +91,12 @@ test('T01 прямой MP4 находится, маскируется и ска�
   const report = await popup.getByTestId('report-json').innerText();
   expect(report).not.toContain('supersecret');
   expect(report).toContain('token=***');
+  const version = (JSON.parse(fs.readFileSync(path.join(extensionSource, 'manifest.json'), 'utf8')) as { version: string }).version;
+  expect(report.split('\n')[1]).toMatch(new RegExp(`"build": "Universal Video Detector ${version.replace(/\./g, '\\.')}, commit [0-9a-f]{7,}(-dirty)?, собрано \\d{4}-\\d\\d-\\d\\dT`));
+  await expect(popup.getByTestId('build-stamp')).toContainText(`Сборка ${version} · commit `);
+  const options = await context.newPage();
+  await options.goto(`chrome-extension://${extensionId}/options.html`);
+  await expect(options.getByTestId('build-stamp')).toHaveText(await popup.getByTestId('build-stamp').innerText());
 });
 
 test('T02 WebM находится по source', async () => {

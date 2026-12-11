@@ -1,8 +1,11 @@
 import { maskUrl } from './url-utils';
 import type { TabSession } from './types';
+import { BUILD_STAMP, describeBuild, type BuildStamp } from './build-info';
 
-export function buildDiagnosticReport(session: TabSession): Record<string, unknown> {
+/** Первая строка отчёта — отпечаток сборки: по нему видно, какая версия на самом деле установлена. */
+export function buildDiagnosticReport(session: TabSession, stamp: BuildStamp = BUILD_STAMP): Record<string, unknown> {
   return {
+    build: describeBuild(stamp),
     generatedAt: new Date().toISOString(),
     page: maskUrl(session.pageUrl),
     title: session.documentTitle ?? '',
