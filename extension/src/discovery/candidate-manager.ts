@@ -8,6 +8,7 @@ import type {
   Downloadability,
   DrmState,
   NetworkObservation,
+  PermissionGap,
   RawObservation,
   ScanBatch,
   SourceType,
@@ -463,9 +464,9 @@ export function validationRank(state: ValidationState): number {
   }
 }
 
-export function rememberPermissionGap(session: TabSession, origin: string, reason: string): void {
+export function rememberPermissionGap(session: TabSession, origin: string, reason: string, kind?: PermissionGap['kind']): void {
   if (!session.permissionGaps.some((gap) => gap.origin === origin)) {
-    session.permissionGaps.push({ origin, reason });
+    session.permissionGaps.push(kind ? { origin, reason, kind } : { origin, reason });
   }
 }
 

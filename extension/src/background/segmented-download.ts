@@ -1,9 +1,11 @@
-import { abortedError, WholeFileError } from '../common/download-errors';
+import { abortedError, isNetworkReject, networkFailure, WholeFileError } from '../common/download-errors';
 import { AdaptiveLimiter, clampConcurrency } from '../common/concurrency';
 import {
   acceptsByteRanges,
   backoffDelay,
+  DEFAULT_ATTEMPTS,
   fetchMediaResponse,
+  networkBackoffDelay,
   openRangeHeader,
   parseContentRange,
   rangeHeader,
@@ -25,7 +27,9 @@ import {
  * - один проход: первые байты первого ответа идут в файл, а не в мусор;
  * - сервер без `Range` (200 вместо 206, нет `Accept-Ranges`) — откат на одно
  *   соединение по уже открытому телу, без повторного скачивания;
- * - обрыв докачивается с места, а не с нуля (`Range: bytes=<получено>-`);
+ * - обрыв докачивается с места, а не с нуля (`Range: bytes=<получено>-`),
+ *   и у каждого куска свои повторы: один сорванный запрос из десятков не
+ *   должен ронять весь файл;
  * - отмена освобождает соединения: у каждого `fetch` есть сигнал, тела
  *   ответов закрываются;
  * - куски приходят вразнобой, а пишутся строго по смещениям.
@@ -104,7 +108,7 @@ export async function downloadSegmented(url: string, options: SegmentedOptions =
   // Начинаем сразу с заданного предела: это и есть «разумное число» из
   // настроек. Снижаемся при ошибках и потом снова растём — как делает aria2.
   const startLimit = clampConcurrency(options.startConnections ?? wanted, { min: 1, max: wanted });
-  const attempts = Math.max(1, options.attempts ?? 3);
+  const attempts = Math.max(1, options.attempts ?? DEFAULT_ATTEMPTS);
   const store = createStore(options.sink);
   const stats = { requests: 0, peak: 0 };
   let active = 0;
@@ -151,10 +155,21 @@ export async function downloadSegmented(url: string, options: SegmentedOptions =
     const streamed = await streamSequential(first, store, SNIFF_BYTES, maxBytes, options.onProgress);
     let size = streamed.size;
     let head = streamed.head;
+    let bodyError = streamed.error;
+    if (bodyError && options.signal?.aborted) throw abortedError();
+    // Без `Range` докачать с места нельзя: сервер отдаст файл заново с нуля.
+    if (bodyError && !rangeCapable) throw networkFailure(url, bodyError, 1);
+    let failures = bodyError ? 1 : 0;
     // Диапазоны работают, но полный размер сервер не назвал: продолжаем
     // открытыми запросами `bytes=<получено>-`, пока не придёт 416 или пусто.
     if (rangeCapable && total == null) {
       for (let guard = 0; guard < 512; guard += 1) {
+        if (failures > 0) {
+          if (failures >= attempts) throw networkFailure(url, bodyError, failures);
+          const delayMs = networkBackoffDelay(failures, options.networkRetryBaseMs);
+          options.onRetry?.({ attempt: failures, delayMs, error: 'соединение оборвалось посреди ответа' });
+          await sleep(delayMs, options.signal);
+        }
         const next = await withRequest(() => fetchMediaResponse(url, {
           ...options,
           range: openRangeHeader(size),
@@ -180,6 +195,13 @@ export async function downloadSegmented(url: string, options: SegmentedOptions =
         }, size);
         if (piece.head.byteLength > 0 && head.byteLength < SNIFF_BYTES) head = piece.head;
         size = piece.size;
+        if (piece.error) {
+          if (options.signal?.aborted) throw abortedError();
+          bodyError = piece.error;
+          failures = size > before ? 1 : failures + 1;
+          continue;
+        }
+        failures = 0;
         if (size === before) break;
         options.onProgress?.(size, undefined);
       }
@@ -372,15 +394,16 @@ async function fetchRange(
   const wanted = chunk.end - chunk.start + 1;
   const buffer = new Uint8Array(wanted);
   let offset = 0;
-  let attempt = 0;
-  const attempts = Math.max(1, options.attempts ?? 3);
+  // Подряд неудачных проходов без единого нового байта. Проход, который
+  // принёс данные и оборвался, счётчик сбрасывает: докачка идёт с места.
+  let failures = 0;
+  const attempts = Math.max(1, options.attempts ?? DEFAULT_ATTEMPTS);
   while (offset < wanted) {
     if (options.signal?.aborted) throw abortedError();
-    attempt += 1;
     const response = await fetchMediaResponse(url, {
       ...options,
       range: rangeHeader(chunk.start + offset, chunk.end),
-      attempts: 1,
+      attempts,
     });
     if (response.status === 416) {
       void response.body?.cancel().catch(() => undefined);
@@ -405,14 +428,23 @@ async function fetchRange(
         'incomplete',
       );
     }
-    const got = await readInto(response, buffer, offset, wanted - offset);
-    offset += got;
-    if (got === 0) {
-      if (attempt >= attempts) break;
-      const delayMs = backoffDelay(attempt);
-      options.onRetry?.({ attempt, delayMs, status: response.status });
-      await sleep(delayMs, options.signal);
+    const read = await readInto(response, buffer, offset, wanted - offset);
+    offset += read.written;
+    if (read.error == null && read.written > 0) {
+      failures = 0;
+      continue;
     }
+    if (read.error != null && options.signal?.aborted) throw abortedError();
+    failures = read.written > 0 ? 1 : failures + 1;
+    if (failures >= attempts) {
+      if (read.error != null) throw networkFailure(url, read.error, failures);
+      break;
+    }
+    const delayMs = read.error != null ? networkBackoffDelay(failures, options.networkRetryBaseMs) : backoffDelay(failures);
+    options.onRetry?.(read.error != null
+      ? { attempt: failures, delayMs, error: 'соединение оборвалось посреди ответа' }
+      : { attempt: failures, delayMs, status: response.status });
+    await sleep(delayMs, options.signal);
   }
   if (offset < wanted) {
     throw new WholeFileError(
@@ -424,13 +456,22 @@ async function fetchRange(
   return buffer;
 }
 
-async function readInto(response: Response, target: Uint8Array, at: number, limit: number): Promise<number> {
+/**
+ * Читает тело в буфер. Сетевой обрыв посреди тела не бросается, а
+ * возвращается вместе с уже полученными байтами: вызывающий докачает остаток.
+ */
+async function readInto(response: Response, target: Uint8Array, at: number, limit: number): Promise<{ written: number; error?: unknown }> {
   const body = response.body;
   if (!body) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    const take = Math.min(bytes.byteLength, limit);
-    target.set(bytes.subarray(0, take), at);
-    return take;
+    try {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const take = Math.min(bytes.byteLength, limit);
+      target.set(bytes.subarray(0, take), at);
+      return { written: take };
+    } catch (error) {
+      if (!isNetworkReject(error)) throw error;
+      return { written: 0, error };
+    }
   }
   const reader = body.getReader();
   let written = 0;
@@ -442,28 +483,32 @@ async function readInto(response: Response, target: Uint8Array, at: number, limi
       target.set(step.value.subarray(0, take), at + written);
       written += take;
     }
+  } catch (error) {
+    if (!isNetworkReject(error)) throw error;
+    return { written, error };
   } finally {
     await reader.cancel().catch(() => undefined);
   }
-  return written;
+  return { written };
 }
 
 /**
  * Читает начало файла до `limit` байт. Сервер вправе отдать меньше (например,
  * один короткий диапазон), и это не ошибка: остаток докачается запросами,
- * начиная с фактического смещения.
+ * начиная с фактического смещения. Обрыв посреди начала — тоже: план кусков
+ * стартует с того байта, где оборвалось.
  */
 async function readHead(response: Response, limit: number): Promise<Uint8Array> {
   const buffer = new Uint8Array(limit);
-  const got = await readInto(response, buffer, 0, limit);
-  if (got === 0) {
+  const read = await readInto(response, buffer, 0, limit);
+  if (read.written === 0 && read.error == null) {
     throw new WholeFileError(
       'Сервер не отдал начало файла.',
       'Нажмите «Повторить». Если ответ пустой, ссылка могла устареть.',
       'incomplete',
     );
   }
-  return got === limit ? buffer : buffer.subarray(0, got);
+  return read.written === limit ? buffer : buffer.subarray(0, read.written);
 }
 
 async function streamSequential(
@@ -473,7 +518,7 @@ async function streamSequential(
   maxBytes: number,
   onProgress: ((received: number, total?: number) => void) | undefined,
   base = 0,
-): Promise<{ size: number; head: Uint8Array }> {
+): Promise<{ size: number; head: Uint8Array; error?: unknown }> {
   const declared = Number(response.headers.get('content-length'));
   const total = Number.isFinite(declared) && declared > 0 ? declared + base : undefined;
   const reader = response.body?.getReader();
@@ -506,6 +551,9 @@ async function streamSequential(
       size += copy.byteLength;
       onProgress?.(size, total);
     }
+  } catch (error) {
+    if (!isNetworkReject(error)) throw error;
+    return { size, head: head.subarray(0, headLength), error };
   } finally {
     await reader.cancel().catch(() => undefined);
   }

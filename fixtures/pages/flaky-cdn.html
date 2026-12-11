@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>Чужой CDN отказывает без CORS</title>
+  </head>
+  <body>
+    <!-- Файл лежит на другом хосте (localhost), доступа к которому у
+         расширения нет. Первый запрос CDN отдаёт с CORS, дальше отвечает 403
+         без CORS-заголовков, как на просроченную подпись: браузер видит
+         только «NetworkError», настоящий статус скрыт. -->
+    <video id="main" preload="none" title="Файл на CDN"></video>
+    <script>
+      document.getElementById('main').src = `http://localhost:${location.port}/flaky/file.mp4?id=hidden&size=1048576&cors=star&refuseFrom=2&status=403`;
+    </script>
+  </body>
+</html>

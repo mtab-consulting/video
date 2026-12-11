@@ -30,6 +30,7 @@ import { fullFileSize, sniffMedia } from '../discovery/media-sniff';
 import { assembleHls } from '../discovery/hls-assemble';
 import { canStreamToDisk, openDiskStream } from './stream-store';
 import { isShortFile, readWholeFile, WholeFileError, type ReadWholeFileReport } from './whole-file';
+import { hiddenResponseFailure } from '../common/download-errors';
 import { DownloadQueue, QueueDropped } from './download-queue';
 import { readDownloadSettings, writeDownloadSettings } from './download-settings-store';
 import type { DownloadSettings } from '../common/download-settings';
@@ -566,6 +567,7 @@ async function handleMessage(message: unknown, sender: browser.Runtime.MessageSe
       if (!origin) return { ok: false, error: 'Неизвестный сайт.' };
       await registerOrigin(hostPermissionPattern(origin));
       attachNetworkObservers();
+      if (tabId != null) await mutate(tabId, (current) => clearPermissionGap(current, origin));
       if (message.reload === true && tabId != null) await browser.tabs.reload(tabId);
       else if (tabId != null) {
         const error = await inject(tabId);
@@ -1008,11 +1010,12 @@ async function runDirectInQueue(
   } catch (error) {
     // Отмена и снятие с очереди уже отражены в задаче.
     if (error instanceof QueueDropped) return;
-    const message = error instanceof Error ? error.message : String(error);
-    const action = error instanceof WholeFileError ? error.action : 'Нажмите «Повторить».';
+    const explained = await explainNetworkFailure(tabId, candidate.url, error);
+    const message = explained instanceof Error ? explained.message : String(explained);
+    const action = explained instanceof WholeFileError ? explained.action : 'Нажмите «Повторить».';
     await updateDownload(tabId, taskId, (currentTask) => {
       if (currentTask.state === 'cancelled' || currentTask.state === 'completed') return;
-      currentTask.state = error instanceof WholeFileError && error.code === 'too-large' ? 'unsupported' : 'failed';
+      currentTask.state = explained instanceof WholeFileError && explained.code === 'too-large' ? 'unsupported' : 'failed';
       currentTask.error = message;
       currentTask.action = action;
       currentTask.updatedAt = Date.now();
@@ -1151,6 +1154,26 @@ async function saveDirectThroughOffscreen(input: {
 
 const directStops = new Map<string, AbortController>();
 const assembleStops = new Map<string, AbortController>();
+
+/**
+ * Сетевой срыв при загрузке с домена, к которому у расширения нет доступа, —
+ * почти всегда скрытый отказ сервера: запрос шёл по правилам CORS, а ответ
+ * без CORS-заголовков (403 просроченной подписи, 429, 5xx) браузер отдаёт как
+ * «NetworkError». Тогда говорим это прямо и показываем в панели кнопку
+ * «Разрешить доступ»: с правом на домен браузер покажет настоящий статус.
+ */
+async function explainNetworkFailure(tabId: number, fallbackUrl: string | undefined, error: unknown): Promise<unknown> {
+  if (!(error instanceof WholeFileError) || error.code !== 'network') return error;
+  const url = error.url || fallbackUrl || '';
+  const origin = originOf(url);
+  if (!origin) return error;
+  const allowed = await browser.permissions.contains({ origins: [hostPermissionPattern(origin)] }).catch(() => true);
+  if (allowed) return error;
+  await mutate(tabId, (session) => {
+    rememberPermissionGap(session, origin, 'Загрузка файла сорвалась с сетевой ошибкой.', 'download');
+  });
+  return hiddenResponseFailure(url);
+}
 
 function abortedDownload(): WholeFileError {
   return new WholeFileError('Скачивание отменено.', 'Нажмите «Скачать» ещё раз, если файл нужен.', 'aborted');
@@ -1378,17 +1401,21 @@ async function runHlsAssembly(
       signal: abort.signal,
     });
     if (!saved.ok) {
+      const explained = saved.code === 'network'
+        ? await explainNetworkFailure(tabId, candidate.url, new WholeFileError(saved.error || '', saved.action || '', 'network'))
+        : undefined;
       await updateDownload(tabId, taskId, (currentTask) => {
         if (currentTask.state === 'cancelled') return;
         currentTask.state = 'failed';
-        currentTask.error = saved.error || 'Сборка сегментов не завершилась.';
-        currentTask.action = saved.action || 'Нажмите «Повторить сборку».';
+        currentTask.error = (explained instanceof Error && explained.message) || saved.error || 'Сборка сегментов не завершилась.';
+        currentTask.action = (explained instanceof WholeFileError && explained.action) || saved.action || 'Нажмите «Повторить сборку».';
         currentTask.updatedAt = Date.now();
       });
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const action = error instanceof WholeFileError ? error.action : 'Нажмите «Повторить сборку».';
+    const explained = abort.signal.aborted ? error : await explainNetworkFailure(tabId, candidate.url, error);
+    const message = explained instanceof Error ? explained.message : String(explained);
+    const action = explained instanceof WholeFileError ? explained.action : 'Нажмите «Повторить сборку».';
     await updateDownload(tabId, taskId, (currentTask) => {
       if (currentTask.state === 'cancelled') return;
       currentTask.state = abort.signal.aborted ? 'cancelled' : 'failed';

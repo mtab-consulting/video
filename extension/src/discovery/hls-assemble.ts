@@ -1,9 +1,9 @@
 import { formatBytes } from '../common/format';
 import { JSON_SCAN_LIMIT } from '../common/types';
 import { MAX_IN_MEMORY_BYTES } from '../background/whole-file';
-import { WholeFileError, abortedError } from '../common/download-errors';
+import { WholeFileError, abortedError, isNetworkReject, networkFailure } from '../common/download-errors';
 import { AdaptiveLimiter, clampConcurrency } from '../common/concurrency';
-import { fetchMediaResponse, rangeHeader, type RetryInfo } from '../background/http';
+import { fetchMediaResponse, networkBackoffDelay, rangeHeader, sleep, type RetryInfo } from '../background/http';
 import { parseHlsPlaylist, type HlsByteRange, type HlsSegment, type PlaylistParse } from './hls-playlist';
 import { LiveWindowTracker, liveNotice, pollIntervalMs } from './hls-live';
 
@@ -504,7 +504,8 @@ async function loadPlaylist(url: string, fetchImpl: typeof fetch, referrer?: str
 /**
  * Один сегмент. Повторы — только на сетевые ошибки, 408, 425, 429 и 5xx.
  * 401/403/404 окончательны: повторять их — значит зря тратить трафик и
- * задерживать честную ошибку до конца таймаута.
+ * задерживать честную ошибку до конца таймаута. Обрыв посреди тела сегмента —
+ * тоже сетевая ошибка: сегмент короткий, его проще запросить заново целиком.
  */
 async function fetchBytes(
   fetchImpl: typeof fetch,
@@ -516,45 +517,58 @@ async function fetchBytes(
   onRetry?: (info: RetryInfo) => void,
 ): Promise<Uint8Array> {
   const rangeValue = rangeHeaderFor(range);
-  const response = await fetchMediaResponse(url, {
-    fetchImpl,
-    referrer,
-    range: rangeValue,
-    signal,
-    attempts: ATTEMPTS,
-    onRetry: (info) => onRetry?.(info),
-  });
-  if (response.status >= 400) {
-    void response.body?.cancel().catch(() => undefined);
-    if (response.status === 401 || response.status === 403) {
+  for (let attempt = 1; ; attempt += 1) {
+    const response = await fetchMediaResponse(url, {
+      fetchImpl,
+      referrer,
+      range: rangeValue,
+      signal,
+      attempts: ATTEMPTS,
+      onRetry: (info) => onRetry?.(info),
+    });
+    if (response.status >= 400) {
+      void response.body?.cancel().catch(() => undefined);
+      if (response.status === 401 || response.status === 403) {
+        throw new WholeFileError(
+          `Сервер отклонил сегмент (HTTP ${response.status}).`,
+          'Обновите страницу и запустите ролик. Авторизация и подпись ссылки не обновляются расширением.',
+          'http',
+        );
+      }
+      if (response.status === 404) {
+        throw new WholeFileError(
+          'Сегмент не найден (HTTP 404).',
+          'Перезагрузите страницу с мониторингом: список сегментов мог уже смениться.',
+          'http',
+        );
+      }
       throw new WholeFileError(
-        `Сервер отклонил сегмент (HTTP ${response.status}).`,
-        'Обновите страницу и запустите ролик. Авторизация и подпись ссылки не обновляются расширением.',
+        `Сервер вернул HTTP ${response.status} вместо сегмента.`,
+        'Нажмите «Повторить». Если ссылка короткая, запустите воспроизведение ещё раз.',
         'http',
       );
     }
-    if (response.status === 404) {
+    let bytes: Uint8Array;
+    try {
+      bytes = await readBody(response, maxBytes);
+    } catch (error) {
+      if (!isNetworkReject(error)) throw error;
+      if (signal?.aborted) throw abortedError();
+      if (attempt >= ATTEMPTS) throw networkFailure(url, error, attempt);
+      const delayMs = networkBackoffDelay(attempt);
+      onRetry?.({ attempt, delayMs, error: 'соединение оборвалось посреди сегмента' });
+      await sleep(delayMs, signal);
+      continue;
+    }
+    if (looksLikeHtml(bytes)) {
       throw new WholeFileError(
-        'Сегмент не найден (HTTP 404).',
-        'Перезагрузите страницу с мониторингом: список сегментов мог уже смениться.',
+        'Вместо сегмента пришла HTML-страница.',
+        'Обновите страницу. Если ролик защищён или ссылка истекла, сборка останавливается.',
         'http',
       );
     }
-    throw new WholeFileError(
-      `Сервер вернул HTTP ${response.status} вместо сегмента.`,
-      'Нажмите «Повторить». Если ссылка короткая, запустите воспроизведение ещё раз.',
-      'http',
-    );
+    return bytes;
   }
-  const bytes = await readBody(response, maxBytes);
-  if (looksLikeHtml(bytes)) {
-    throw new WholeFileError(
-      'Вместо сегмента пришла HTML-страница.',
-      'Обновите страницу. Если ролик защищён или ссылка истекла, сборка останавливается.',
-      'http',
-    );
-  }
-  return bytes;
 }
 
 async function readBody(response: Response, maxBytes: number): Promise<Uint8Array> {
